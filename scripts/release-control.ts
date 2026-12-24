@@ -8,12 +8,34 @@ import { setTimeout as pause } from "node:timers/promises";
 const exec = promisify(execFile);
 const registry = "https://registry.npmjs.org";
 
+interface ExpectedRelease {
+  name: string;
+  version: string;
+  gitHead: string;
+}
+
+interface PublishedRelease {
+  name?: string;
+  version?: string;
+  gitHead?: string;
+}
+
+interface Timing {
+  timeoutMs?: number;
+  now?: () => number;
+  pause?: (milliseconds: number) => Promise<unknown>;
+}
+
+interface WaitOptions extends Timing {
+  fetcher?: typeof fetch;
+}
+
 /** 仅 404 表示未发布；其他异常及提交不一致均阻断发布。 */
 export async function readPublishedVersion(
-  expected,
-  fetcher = fetch,
-  signal = AbortSignal.timeout(15000),
-) {
+  expected: ExpectedRelease,
+  fetcher: typeof fetch = fetch,
+  signal: AbortSignal = AbortSignal.timeout(15000),
+): Promise<PublishedRelease | null> {
   const response = await fetcher(
     `${registry}/${encodeURIComponent(expected.name)}/${encodeURIComponent(expected.version)}`,
     { signal },
@@ -21,7 +43,7 @@ export async function readPublishedVersion(
   if (response.status === 404) return null;
   if (!response.ok)
     throw new Error(`npm registry 查询失败：HTTP ${response.status}`);
-  const value = await response.json();
+  const value = (await response.json()) as PublishedRelease;
   if (
     value?.name !== expected.name ||
     value?.version !== expected.version ||
@@ -33,17 +55,17 @@ export async function readPublishedVersion(
 }
 
 // 使用截止时间限制请求与休眠；传播延迟可重试，权限和内容错误直接传播。
-async function waitFor(
-  check,
-  message,
-  { timeoutMs = 120000, now = Date.now, pause: sleep = pause } = {},
-) {
+async function waitFor<T>(
+  check: (signal: AbortSignal) => Promise<T | null>,
+  message: string,
+  { timeoutMs = 120000, now = Date.now, pause: sleep = pause }: Timing = {},
+): Promise<T> {
   const deadline = now() + timeoutMs;
   while (now() < deadline) {
     const remaining = deadline - now();
     if (remaining <= 0) break;
     const signal = AbortSignal.timeout(Math.min(15000, remaining));
-    let value;
+    let value: T | null;
     try {
       value = await check(signal);
     } catch (error) {
@@ -62,9 +84,9 @@ async function waitFor(
 
 /** 最多等待两分钟让精确版本可见，内容冲突立即失败。 */
 export async function waitForPublication(
-  expected,
-  { fetcher = fetch, ...timing } = {},
-) {
+  expected: ExpectedRelease,
+  { fetcher = fetch, ...timing }: WaitOptions = {},
+): Promise<PublishedRelease> {
   return waitFor(
     (signal) => readPublishedVersion(expected, fetcher, signal),
     "npm 发布版本尚不可查询，暂不公开 GitHub Release",
@@ -73,20 +95,20 @@ export async function waitForPublication(
 }
 
 // 工作流仅发布正式版本；无依赖比较三段数字，确保安装前和旧标签恢复也可使用。
-function stableVersion(value) {
+function stableVersion(value: unknown): bigint[] {
   if (
     typeof value !== "string" ||
     !/^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/.test(value)
   )
     throw new Error("npm latest 版本不是有效的正式版本");
-  return value.split(".").map(BigInt);
+  return value.split(".").map((part) => BigInt(part));
 }
 
 /** latest 落后则等待，相等才标最新；更高版本表示旧标签重试。 */
 export async function waitForLatest(
-  expected,
-  { fetcher = fetch, ...timing } = {},
-) {
+  expected: ExpectedRelease,
+  { fetcher = fetch, ...timing }: WaitOptions = {},
+): Promise<boolean> {
   const target = stableVersion(expected.version);
   return waitFor(
     async (signal) => {
@@ -97,7 +119,7 @@ export async function waitForLatest(
       if (response.status === 404) return null;
       if (!response.ok)
         throw new Error(`npm latest 查询失败：HTTP ${response.status}`);
-      const latest = await response.json();
+      const latest = (await response.json()) as PublishedRelease;
       if (latest?.name !== expected.name)
         throw new Error("npm latest 包名不一致");
       const current = stableVersion(latest.version);
@@ -114,13 +136,13 @@ export async function waitForLatest(
 
 /** 分页精确查找标签；查询失败直接退出，旧标签重试不更新 Latest。 */
 export async function syncGithubRelease(
-  repo,
-  tag,
-  notes,
-  latest,
-  run = async (args) => (await exec("gh", args)).stdout,
-) {
-  const pages = JSON.parse(
+  repo: string,
+  tag: string,
+  notes: string,
+  latest: boolean,
+  run: (args: string[]) => Promise<string> = async (args) => (await exec("gh", args)).stdout,
+): Promise<void> {
+  const pages: unknown = JSON.parse(
     await run([
       "api",
       `repos/${repo}/releases?per_page=100`,
@@ -130,7 +152,7 @@ export async function syncGithubRelease(
   );
   if (!Array.isArray(pages) || !pages.every(Array.isArray))
     throw new Error("GitHub Release 列表格式异常");
-  const exists = pages.flat().some((release) => release.tag_name === tag);
+  const exists = (pages as unknown[][]).flat().some((release) => (release as { tag_name?: string }).tag_name === tag);
   const args = [
     "release",
     exists ? "edit" : "create",
@@ -147,13 +169,13 @@ export async function syncGithubRelease(
   await run(args);
 }
 
-async function main() {
+async function main(): Promise<void> {
   const [mode, tag, notes] = process.argv.slice(2);
   if (!["validate", "check", "release"].includes(mode))
     throw new Error(
-      "用法：release-control.mjs <validate|check|release> <tag> [notes]",
+      "用法：release-control.ts <validate|check|release> <tag> [notes]",
     );
-  const manifest = JSON.parse(await readFile("package.json", "utf8"));
+  const manifest = JSON.parse(await readFile("package.json", "utf8")) as { name: string; version: string };
   if (!/^v\d+\.\d+\.\d+$/.test(tag ?? "") || tag !== `v${manifest.version}`)
     throw new Error("标签与包版本不一致");
   const gitHead = (await exec("git", ["rev-parse", "HEAD"])).stdout.trim();

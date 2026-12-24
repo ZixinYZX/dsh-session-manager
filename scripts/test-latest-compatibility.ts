@@ -4,15 +4,15 @@ import { dirname, join } from "node:path";
 import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
 import { spawn } from "node:child_process";
-import { cordisTestDependencies, hasSessionDataSplit, hostTestOverrides } from "./host-test-dependencies.mjs";
+import { cordisTestDependencies, hasSessionDataSplit, hostTestOverrides } from "./host-test-dependencies.ts";
 
 const root = fileURLToPath(new URL("..", import.meta.url));
 const isolated = await mkdtemp(join(tmpdir(), "dsh-am-latest-compat-"));
-const manifest = JSON.parse(await readFile(join(root, "package.json"), "utf8"));
+const manifest = JSON.parse(await readFile(join(root, "package.json"), "utf8")) as { devDependencies: Record<string, string> };
 const version = manifest.devDependencies["@deepseek-ai/dsh-session"];
 const npm = process.platform === "win32" ? process.execPath : "npm";
 const npmPrefix = process.platform === "win32" ? [join(dirname(process.execPath), "node_modules", "npm", "bin", "npm-cli.js")] : [];
-function run(command, args, env = process.env) {
+function run(command: string, args: string[], env: NodeJS.ProcessEnv = process.env): Promise<void> {
 	return new Promise((resolve, reject) => {
 		const child = spawn(command, args, { cwd: isolated, env, stdio: "inherit" });
 		child.once("error", reject);
@@ -20,7 +20,7 @@ function run(command, args, env = process.env) {
 	});
 }
 try {
-	const dependencies = Object.fromEntries([
+	const dependencies: Record<string, string> = Object.fromEntries([
 		"session",
 		...(hasSessionDataSplit(version) ? ["session-data", "session-data-persisted", "session-store"] : []),
 		"session-persistence", "session-persistence-jsonl", "session-format-catalog", "session-format-v3-to-v4", "session-query", "session-projection", "session-projection-cache", "workspace", "spill-local", "typert-protocol", "typert-registry"

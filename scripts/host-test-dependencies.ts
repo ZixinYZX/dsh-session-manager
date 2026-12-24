@@ -1,7 +1,7 @@
 // 同代宿主的依赖范围允许后续版本；隔离验收固定传递依赖，避免宿主混版。
 // 覆盖仍支持的里程碑宿主：0.2.2-rc.1、0.2.2-rc.5、0.3.0-rc.1、0.3.0-rc.2、0.3.0-rc.3、0.3.0-rc.4 与 0.3.0-rc.5。
-export function cordisTestDependencies(cordisVersion) {
-	const bundles = {
+export function cordisTestDependencies(cordisVersion: string): Record<string, string> {
+	const bundles: Record<string, Record<string, string>> = {
 		"4.1.0": {
 			"@deepseek-ai/cordis": "4.1.0",
 			"@deepseek-ai/schemastery": "3.19.0",
@@ -57,7 +57,7 @@ export function cordisTestDependencies(cordisVersion) {
 }
 
 /** 0.2.3-alpha.4 起 DSH 将 session-data / session-data-persisted / session-store 拆包。 */
-export function hasSessionDataSplit(version) {
+export function hasSessionDataSplit(version: unknown): boolean {
 	const match = /^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?$/.exec(String(version ?? "").trim());
 	if (!match) return false;
 	const major = Number(match[1]);
@@ -76,7 +76,7 @@ export function hasSessionDataSplit(version) {
 	return true;
 }
 
-export function hostTestOverrides(version) {
+export function hostTestOverrides(version: string): Record<string, string> {
 	// 里程碑宿主版本：0.2.2 下界 / 末版、0.3.0-rc.1、0.3.0-rc.2、0.3.0-rc.3、0.3.0-rc.4 与 0.3.0-rc.5。
 	const supported = [
 		"0.2.2-rc.1",

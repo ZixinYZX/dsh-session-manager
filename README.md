@@ -114,6 +114,7 @@ pnpm test         # 构建 + node --import tsx --test test/*.test.mjs
 ```
 
 - `src/`：宿主与客户端 TypeScript 源码（`pnpm typecheck` 严格类型检查，禁止 `any`）。
+- `scripts/`：构建、发布与版本矩阵脚本（TypeScript，由 Node 原生执行，同样纳入 `pnpm typecheck`）。
 - `src/legacy/`：历史兼容代码（`// @ts-nocheck`，不参与严格类型门禁）。
 - 浏览器端统一使用官方 `contextMenus` / `slots` / `remote.desktopFiles`；不注册自建 HTTP 路由。
 

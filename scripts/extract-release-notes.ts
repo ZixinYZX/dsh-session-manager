@@ -4,12 +4,12 @@ const tag = process.argv[2] || process.env.GITHUB_REF_NAME
 const outputPath = process.argv[3] || 'release-notes.md'
 
 if (!tag) {
-  throw new Error('Usage: node scripts/extract-release-notes.mjs <tag> [output]')
+  throw new Error('Usage: node scripts/extract-release-notes.ts <tag> [output]')
 }
 
 const version = tag.replace(/^v/, '')
 
-function getHeaderVersion(line) {
+function getHeaderVersion(line: string): string | null {
   const bracketed = line.match(/^##\s+\[([^\]]+)\]/)
   if (bracketed) return bracketed[1]
 
@@ -20,7 +20,7 @@ function getHeaderVersion(line) {
   return plain?.[1] || null
 }
 
-function extractSection(path) {
+function extractSection(path: string): string | null {
   if (!existsSync(path)) return null
 
   const lines = readFileSync(path, 'utf8').split(/\r?\n/)

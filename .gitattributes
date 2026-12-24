@@ -2,3 +2,6 @@
 *.js text eol=lf
 *.mjs text eol=lf
 *.ts text eol=lf
+
+# lib/ 是 src/ 的构建产物，标记为生成文件：不参与 GitHub 语言统计，也不在差异中展开。
+lib/** linguist-generated=true

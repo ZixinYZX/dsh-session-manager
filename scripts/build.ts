@@ -3,6 +3,7 @@
 import { randomUUID } from "node:crypto";
 import { access, readdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { build } from "esbuild";
+import type { Metafile } from "esbuild";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -18,18 +19,18 @@ let published = false;
  * 被 minify 抹掉的第三方版权声明按 esbuild metafile 逐个补回文件尾部。
  * 宿主在运行时提供的模块（@deepseek-ai/*、react/react-dom 别名到 shim）不进包，也就不列入。
  */
-async function bundledLicenseNotice(metafile) {
-	const directories = new Map();
+async function bundledLicenseNotice(metafile: Metafile): Promise<string> {
+	const directories = new Map<string, string>();
 	for (const input of Object.keys(metafile.inputs)) {
 		const match = input.replaceAll("\\", "/").match(/^(.*node_modules\/(?:\.pnpm\/[^/]+\/node_modules\/)?((?:@[^/]+\/)?[^/]+))\//);
 		if (match === null || match[2].startsWith("@deepseek-ai/")) continue;
 		if (!directories.has(match[2])) directories.set(match[2], match[1]);
 	}
-	const blocks = [];
+	const blocks: string[] = [];
 	for (const [name, directory] of [...directories].sort(([left], [right]) => left < right ? -1 : 1)) {
 		const file = (await readdir(directory)).find((entry) => /^licen[sc]e/i.test(entry));
 		if (file === undefined) {
-			const manifest = JSON.parse(await readFile(join(directory, "package.json"), "utf8"));
+			const manifest = JSON.parse(await readFile(join(directory, "package.json"), "utf8")) as { license?: unknown };
 			blocks.push(`${name}\n\n${typeof manifest.license === "string" ? manifest.license : "see package.json"} (declared in package.json)`);
 			continue;
 		}
@@ -39,7 +40,7 @@ async function bundledLicenseNotice(metafile) {
 	return lines.join("\n");
 }
 
-async function exists(path) {
+async function exists(path: string): Promise<boolean> {
 	try {
 		await access(path);
 		return true;
@@ -79,7 +80,9 @@ try {
 			"react-dom/client": join(sourceDirectory, "host-react-dom-shim.ts")
 		}
 	});
-	const clientSource = clientBundle.outputFiles[0].text;
+	const clientOutput = clientBundle.outputFiles?.[0];
+	if (clientOutput === undefined || clientBundle.metafile === undefined) throw new Error("esbuild 未返回客户端产物或 metafile");
+	const clientSource = clientOutput.text;
 	const thirdPartyNotices = await bundledLicenseNotice(clientBundle.metafile);
 	await writeFile(join(stagingDirectory, "client.js"), `window.__ModuleLoader__.load({
   id: "dsh-session-manager",

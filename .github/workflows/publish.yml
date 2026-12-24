@@ -49,12 +49,12 @@ jobs:
 
       - name: 校验标签和双语说明
         run: |
-          node .release-tools/scripts/release-control.mjs validate "$RELEASE_TAG"
-          node .release-tools/scripts/extract-release-notes.mjs "$RELEASE_TAG" "$RUNNER_TEMP/release-notes.md"
+          node .release-tools/scripts/release-control.ts validate "$RELEASE_TAG"
+          node .release-tools/scripts/extract-release-notes.ts "$RELEASE_TAG" "$RUNNER_TEMP/release-notes.md"
 
       - name: 检查 npm 精确版本与提交
         id: check
-        run: node .release-tools/scripts/release-control.mjs check "$RELEASE_TAG"
+        run: node .release-tools/scripts/release-control.ts check "$RELEASE_TAG"
 
       - name: Enable pnpm
         if: steps.check.outputs.published != 'true'
@@ -75,4 +75,4 @@ jobs:
       - name: 确认 npm 发布后同步 GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
-        run: node .release-tools/scripts/release-control.mjs release "$RELEASE_TAG" "$RUNNER_TEMP/release-notes.md"
+        run: node .release-tools/scripts/release-control.ts release "$RELEASE_TAG" "$RUNNER_TEMP/release-notes.md"

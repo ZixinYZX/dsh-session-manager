@@ -4,7 +4,7 @@ import { readFile } from "node:fs/promises";
 import { promisify } from "node:util";
 
 const run = promisify(execFile);
-const packageJson = JSON.parse(await readFile("package.json", "utf8"));
+const packageJson = JSON.parse(await readFile("package.json", "utf8")) as { scripts?: { prepare?: unknown; build?: unknown } };
 const gitignore = (await readFile(".gitignore", "utf8")).split(/\r?\n/u);
 const ignoresLib = gitignore.some((line) => line === "lib" || line === "lib/" || line === "/lib/");
 
@@ -14,7 +14,7 @@ if (packageJson.scripts?.prepare !== undefined || ignoresLib) {
 }
 
 const { stdout } = await run("git", ["ls-files", "--", "lib"]);
-if (!stdout.trim()) {
+if (!String(stdout).trim()) {
 	process.stderr.write("lib 运行文件必须纳入 Git，否则从 GitHub 安装缺少可运行产物。\n");
 	process.exit(1);
 }

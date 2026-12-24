@@ -6,7 +6,7 @@ import {
   waitForPublication,
   waitForLatest,
   syncGithubRelease,
-} from "../scripts/release-control.mjs";
+} from "../scripts/release-control.ts";
 const expected = {
   name: "dsh-session-manager",
   version: "0.1.35",
@@ -175,10 +175,10 @@ import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 const exec = promisify(execFile);
 const control = fileURLToPath(
-  new URL("../scripts/release-control.mjs", import.meta.url),
+  new URL("../scripts/release-control.ts", import.meta.url),
 );
 const extract = fileURLToPath(
-  new URL("../scripts/extract-release-notes.mjs", import.meta.url),
+  new URL("../scripts/extract-release-notes.ts", import.meta.url),
 );
 
 test("CLI 校验真实标签提交，已发布写 true，权限错误不得输出 false", async () => {

@@ -114,6 +114,7 @@ pnpm test         # build + node --import tsx --test test/*.test.mjs
 ```
 
 - `src/`: host and client TypeScript sources (strict typecheck, no `any`).
+- `scripts/`: build, release, and version-matrix scripts (TypeScript, run natively by Node, covered by `pnpm typecheck`).
 - `src/legacy/`: legacy compatibility code (`// @ts-nocheck`, excluded from the strict type gate).
 - The browser half uses official `contextMenus` / `slots` / `remote.desktopFiles`; no custom HTTP routes.
 

@@ -8,13 +8,13 @@ import { promisify } from "node:util";
 import test from "node:test";
 
 const run = promisify(execFile);
-const checker = fileURLToPath(new URL("../scripts/check-generated.mjs", import.meta.url));
+const checker = fileURLToPath(new URL("../scripts/check-generated.ts", import.meta.url));
 
 test("生成物门禁要求 GitHub 安装包含 lib，且不依赖被拦截的构建脚本", async () => {
   const cwd = await mkdtemp(join(tmpdir(), "dsh-generated-policy-"));
   try {
     await run("git", ["init"], { cwd });
-    await writeFile(join(cwd, "package.json"), JSON.stringify({ scripts: { build: "node scripts/build.mjs" } }), "utf8");
+    await writeFile(join(cwd, "package.json"), JSON.stringify({ scripts: { build: "node scripts/build.ts" } }), "utf8");
     await writeFile(join(cwd, ".gitignore"), "node_modules/\n", "utf8");
     await mkdir(join(cwd, "lib"));
     await writeFile(join(cwd, "lib", "index.js"), "export {};\n", "utf8");
@@ -29,7 +29,7 @@ test("生成物门禁要求 GitHub 安装包含 lib，且不依赖被拦截的�
     await writeFile(join(cwd, "package.json"), JSON.stringify({ scripts: { prepare: "pnpm build" } }), "utf8");
     await assert.rejects(run(process.execPath, [checker], { cwd }), /不能依赖被拦截的构建脚本/);
 
-    await writeFile(join(cwd, "package.json"), JSON.stringify({ scripts: { build: "node scripts/build.mjs" } }), "utf8");
+    await writeFile(join(cwd, "package.json"), JSON.stringify({ scripts: { build: "node scripts/build.ts" } }), "utf8");
     await run(process.execPath, [checker], { cwd });
   } finally {
     await rm(cwd, { recursive: true, force: true });

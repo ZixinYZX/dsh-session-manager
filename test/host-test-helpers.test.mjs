@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
 import test from "node:test";
-import { hasSessionDataSplit } from "../scripts/host-test-dependencies.mjs";
+import { hasSessionDataSplit } from "../scripts/host-test-dependencies.ts";
 import { FETCH_BAD_PORTS, listenOnFetchablePort } from "./helpers/safe-listen.mjs";
 
 test("hasSessionDataSplit 精确识别 0.2.3-alpha.4+ 及未来版本的 session-data 拆包边界", () => {

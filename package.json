@@ -33,13 +33,13 @@
     "NOTICE"
   ],
   "scripts": {
-    "build": "pnpm typecheck && node scripts/build.mjs && node scripts/check-package.mjs",
+    "build": "pnpm typecheck && node scripts/build.ts && node scripts/check-package.ts",
     "test": "pnpm build && node --import tsx --test test/*.test.mjs",
-    "test:matrix": "pnpm build && node scripts/test-version-matrix.mjs",
-    "test:latest": "pnpm build && node scripts/test-latest-compatibility.mjs",
+    "test:matrix": "pnpm build && node scripts/test-version-matrix.ts",
+    "test:latest": "pnpm build && node scripts/test-latest-compatibility.ts",
     "test:compat": "pnpm build && pnpm test:matrix",
     "pack:check": "pnpm pack --dry-run",
-    "verify": "pnpm test && pnpm test:compat && pnpm pack:check && node scripts/check-generated.mjs",
+    "verify": "pnpm test && pnpm test:compat && pnpm pack:check && node scripts/check-generated.ts",
     "release:preflight": "pwsh -NoProfile -File scripts/release-preflight.ps1",
     "prepublishOnly": "pnpm verify",
     "prepack": "pnpm build",

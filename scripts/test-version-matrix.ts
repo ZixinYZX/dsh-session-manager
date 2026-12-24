@@ -4,10 +4,10 @@ import { basename, dirname, join } from "node:path";
 import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
 import { spawn } from "node:child_process";
-import { cordisTestDependencies, hasSessionDataSplit, hostTestOverrides } from "./host-test-dependencies.mjs";
+import { cordisTestDependencies, hasSessionDataSplit, hostTestOverrides } from "./host-test-dependencies.ts";
 
 const root = fileURLToPath(new URL("..", import.meta.url));
-const manifest = JSON.parse(await readFile(join(root, "package.json"), "utf8"));
+const manifest = JSON.parse(await readFile(join(root, "package.json"), "utf8")) as { devDependencies: Record<string, string> };
 // 支持范围里程碑宿主：0.2.2 下界 / 末版、0.3.0-rc.1、0.3.0-rc.2、0.3.0-rc.3、0.3.0-rc.4 与 0.3.0-rc.5。
 const profiles = [
 	{ version: "0.2.2-rc.1", cordis: "4.1.0", latest: true },
@@ -22,12 +22,12 @@ const npm = process.platform === "win32" ? process.execPath : "npm";
 const npmPrefix = process.platform === "win32" ? [join(dirname(process.execPath), "node_modules", "npm", "bin", "npm-cli.js")] : [];
 const testNames = (await readdir(join(root, "test"))).filter((name) => name.endsWith(".test.mjs"));
 
-function run(command, args, cwd, env = process.env) {
+function run(command: string, args: string[], cwd: string, env: NodeJS.ProcessEnv = process.env): Promise<string> {
 	return new Promise((resolve, reject) => {
 		const child = spawn(command, args, { cwd, env, stdio: ["ignore", "pipe", "pipe"] });
 		let output = "";
-		child.stdout.setEncoding("utf8").on("data", (data) => { output += data; });
-		child.stderr.setEncoding("utf8").on("data", (data) => { output += data; });
+		child.stdout.setEncoding("utf8").on("data", (data: string) => { output += data; });
+		child.stderr.setEncoding("utf8").on("data", (data: string) => { output += data; });
 		child.once("error", reject);
 		child.once("exit", (code, signal) => code === 0 ? resolve(output) : reject(new Error(`命令失败（${code ?? signal}）：${command}\n${output}`)));
 	});
@@ -37,13 +37,13 @@ if (manifest.devDependencies["@deepseek-ai/dsh-session"] !== "0.3.0-rc.5") {
 	throw new Error(`开发依赖基线必须钉为 0.3.0-rc.5，实际 ${manifest.devDependencies["@deepseek-ai/dsh-session"]}`);
 }
 const sessionSplitPackages = new Set(["@deepseek-ai/dsh-session-data", "@deepseek-ai/dsh-session-data-persisted", "@deepseek-ai/dsh-session-store"]);
-const failures = [];
+const failures: string[] = [];
 for (const profile of profiles) {
 	const isolated = await mkdtemp(join(tmpdir(), "dsh-am-matrix-"));
 	console.log(`\nDSH ${profile.version} / Cordis ${profile.cordis}：安装隔离依赖并执行全量回归`);
 	try {
 		const splitSessionData = hasSessionDataSplit(profile.version);
-		const dependencies = {};
+		const dependencies: Record<string, string> = {};
 		for (const [name, pinned] of Object.entries(manifest.devDependencies)) {
 			if (name === "@deepseek-ai/dsh-error" && profile.version === "0.2.2-rc.1") continue;
 			if (sessionSplitPackages.has(name) && !splitSessionData) continue;
@@ -56,11 +56,11 @@ for (const profile of profiles) {
 		if (profile.latest && process.platform !== "win32") await run(npm, [...npmPrefix, "rebuild", "fs-ext"], isolated);
 		for (const [name, version] of Object.entries(dependencies)) {
 			if (!name.startsWith("@deepseek-ai/")) continue;
-			const installed = JSON.parse(await readFile(join(isolated, "node_modules", name, "package.json"), "utf8"));
+			const installed = JSON.parse(await readFile(join(isolated, "node_modules", name, "package.json"), "utf8")) as { version?: string };
 			if (installed.version !== version) throw new Error(`${name} 版本混用：期望 ${version}，实际 ${installed.version}`);
 		}
 		for (const directory of ["src", "lib", "scripts", "test", "locale"]) {
-			await cp(join(root, directory), join(isolated, directory), { recursive: true, filter: (source) => basename(source) !== "node_modules" });
+			await cp(join(root, directory), join(isolated, directory), { recursive: true, filter: (source: string) => basename(source) !== "node_modules" });
 		}
 		// 安装清单只用于装载宿主；测试仍审查真实插件清单，不伪造发布依赖。
 		for (const file of ["package.json", "tsconfig.json", ".gitattributes", "README.md", "README.zh-CN.md", "README.en.md", "CHANGELOG.md", "CHANGELOG.zh-CN.md", "LICENSE", "cordis.patch.yml"]) {
