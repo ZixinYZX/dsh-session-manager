@@ -1,0 +1,13 @@
+dsh-session-manager
+Copyright 2026 big-head-pigeon
+
+This product merges code from two upstream projects:
+
+1. dsh-session-menu (MIT License), Copyright (c) big-head-pigeon
+   https://github.com/big-head-pigeon/dsh-session-menu
+   Ported client/host code lives under src/legacy/ and src/session-manager*-related files.
+
+2. @michengai/dsh-archive-manager (Apache License 2.0), Copyright (c) MichengAI
+   https://github.com/MichengAI/dsh-archive-manager
+   The host archive overlay, client archive panel, settings contract, contracts and build scripts
+   are derived from dsh-archive-manager v1.10.3.
