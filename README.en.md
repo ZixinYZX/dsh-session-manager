@@ -103,7 +103,7 @@ Open 「侧边栏 → 插件 → DSH Session Manager」 or edit the plugin confi
 ## Install
 
 ```powershell
-dsh plugin --profile web add dsh-session-manager
+dsh plugin --profile web add github:ZixinYZX/dsh-session-manager
 ```
 
 Restart DSH and hard-refresh the browser (`Ctrl+Shift+R`).

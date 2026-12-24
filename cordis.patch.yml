@@ -4,8 +4,8 @@
 # 创建工作区会报 workspaceController unavailable。
 # 归档能力由 ui-workspace-session-manager 这一条入口装上，停用时卸下。
 # 不要再插入单独的 host 行：插件页可以只关掉那一行，界面还在，诊断就会 404。
-# 自定义侧栏通过优先级覆盖插槽；发布后的安装命令：
-#   dsh plugin --profile web add dsh-session-manager
+# 自定义侧栏通过优先级覆盖插槽；安装命令（GitHub 分发，npm 同名包为他人项目）：
+#   dsh plugin --profile web add github:ZixinYZX/dsh-session-manager
 #
 # DSH 0.2.1-rc.1 起官方已无 ui-settings-unarchive-sessions 入口；
 # 再 disable 会在 dump-config 告警「entry not found」，故不再写入该补丁。

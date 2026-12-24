@@ -171,9 +171,9 @@ export async function syncGithubRelease(
 
 async function main(): Promise<void> {
   const [mode, tag, notes] = process.argv.slice(2);
-  if (!["validate", "check", "release"].includes(mode))
+  if (!["validate", "check", "release", "github"].includes(mode))
     throw new Error(
-      "用法：release-control.ts <validate|check|release> <tag> [notes]",
+      "用法：release-control.ts <validate|check|release|github> <tag> [notes]",
     );
   const manifest = JSON.parse(await readFile("package.json", "utf8")) as { name: string; version: string };
   if (!/^v\d+\.\d+\.\d+$/.test(tag ?? "") || tag !== `v${manifest.version}`)
@@ -194,6 +194,11 @@ async function main(): Promise<void> {
   }
   if (!notes || !process.env.GITHUB_REPOSITORY)
     throw new Error("缺少版本说明或 GitHub 仓库");
+  if (mode === "github") {
+    // 仅 GitHub 分发：不发布也不查询 npm，直接以双语说明创建 / 更新当前标签的 Release。
+    await syncGithubRelease(process.env.GITHUB_REPOSITORY, tag, notes, true);
+    return;
+  }
   await waitForPublication(expected);
   const latest = await waitForLatest(expected);
   await syncGithubRelease(process.env.GITHUB_REPOSITORY, tag, notes, latest);

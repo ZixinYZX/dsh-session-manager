@@ -6,6 +6,7 @@
 
 - **`@file` completion covers other source folders of multi-folder projects**: wraps the Host `fileReferences.list` so non-primary project folders join `@` search as absolute-path candidates (fuzzy matching plus relative and absolute directory drill-down), keeping the Host's own candidates and order intact; extra-folder indexes refresh after tool results and the Host method is restored when the plugin unloads.
 - **Session deletion tolerates domain globals missing expected fields**: trash and favorite state readers treat unexpected global shapes (old storage or a test fixture collapsing domains into one object) as empty instead of failing the deletion.
+- **GitHub-only distribution**: the `dsh-session-manager` name on npm is taken by another author, so the release workflow no longer runs `npm publish` and creates the GitHub Release directly from the bilingual notes after verification; the README install command now uses `github:ZixinYZX/dsh-session-manager`.
 
 ## [1.1.0] - 2026-12-24
 

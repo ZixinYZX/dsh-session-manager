@@ -103,7 +103,7 @@
 ## 安装
 
 ```powershell
-dsh plugin --profile web add dsh-session-manager
+dsh plugin --profile web add github:ZixinYZX/dsh-session-manager
 ```
 
 安装后重启 DSH 并硬刷新浏览器（`Ctrl+Shift+R`）。
