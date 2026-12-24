@@ -211,6 +211,12 @@ for (const compression of ["none", "zstd"]) {
 			closedBeforeRemoval = closed;
 			return remove(id);
 		};
+		// 软删除把会话目录搬入回收站，不再调用 removeTranscriptDirectory；在搬移入口做同等观察。
+		const trashEntry = env.registry.trashSessionEntry.bind(env.registry);
+		env.registry.trashSessionEntry = async (...args) => {
+			closedBeforeRemoval = closed;
+			return trashEntry(...args);
+		};
 		const removed = [];
 		env.ctx.on("api-session/removed", (id) => removed.push(id));
 		// 紧接写入执行删除，不在两者之间主动 flush 或等待后台批量定时器。

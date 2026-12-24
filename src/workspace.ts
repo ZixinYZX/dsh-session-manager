@@ -853,6 +853,14 @@ var ArchiveWorkspaceRegistry = class extends (WorkspaceRegistry as unknown as Re
 		}
 		return this.favoriteDomainPromise;
 	}
+	/** 收藏域全局状态；旧存储或测试夹具折叠成其它形状时按空收藏处理。 */
+	private readFavoriteState(domain: Domain<typeof favoriteDomainSpec>): { favoriteSessionIds: string[] } {
+		const raw = domain.global.get() as unknown;
+		if (raw !== null && typeof raw === "object" && !Array.isArray(raw) && (raw as Record<string, unknown>).favoriteSessionIds === undefined) {
+			return { favoriteSessionIds: [] };
+		}
+		return favoriteStateSchema.parse(raw);
+	}
 	/** 回收站存储域：记录已软删除会话的原路径、头部与删除前状态。 */
 	async trashDomain() {
 		if (!this.trashDomainPromise) {
@@ -864,7 +872,12 @@ var ArchiveWorkspaceRegistry = class extends (WorkspaceRegistry as unknown as Re
 		return this.trashDomainPromise;
 	}
 	private readTrashState(domain: Domain<typeof trashDomainSpec>): TrashState {
-		return trashStateSchema.parse(domain.global.get() ?? { entries: [] });
+		const raw = domain.global.get() as unknown;
+		// 旧存储或测试夹具可能把域全局状态折叠成其它形状：缺少 entries 时按空回收站处理，不阻断删除。
+		if (raw !== null && typeof raw === "object" && !Array.isArray(raw) && (raw as Record<string, unknown>).entries === undefined) {
+			return { entries: [] };
+		}
+		return trashStateSchema.parse(raw ?? { entries: [] });
 	}
 	/** 列出回收站条目（按删除时间倒序），附带回收站内工件是否仍存在。 */
 	async trashEntries(): Promise<TrashEntriesResult> {
@@ -957,7 +970,7 @@ var ArchiveWorkspaceRegistry = class extends (WorkspaceRegistry as unknown as Re
 					if (entry.favorite) {
 						try {
 							const favoriteDomain = await this.favoriteDomain();
-							const favoriteState = favoriteStateSchema.parse(favoriteDomain.global.get());
+							const favoriteState = this.readFavoriteState(favoriteDomain);
 							if (!favoriteState.favoriteSessionIds.includes(sessionId)) {
 								await favoriteDomain.global.set({ favoriteSessionIds: [...favoriteState.favoriteSessionIds, sessionId] });
 							}
@@ -1714,7 +1727,7 @@ var ArchiveWorkspaceRegistry = class extends (WorkspaceRegistry as unknown as Re
 		let favorite = false;
 		try {
 			const favoriteDomain = await this.favoriteDomain();
-			favorite = favoriteStateSchema.parse(favoriteDomain.global.get()).favoriteSessionIds.includes(sessionId);
+			favorite = this.readFavoriteState(favoriteDomain).favoriteSessionIds.includes(sessionId);
 		} catch (error) {
 			this.ctx.logger.warn(`archive-manager: reading favorite flag for trashed session "${sessionId}" failed: ${String(error)}`);
 		}
@@ -1770,7 +1783,7 @@ var ArchiveWorkspaceRegistry = class extends (WorkspaceRegistry as unknown as Re
 		if (favoriteIds.length > 0) {
 			try {
 				const favoriteDomain = await this.favoriteDomain();
-				const favoriteState = favoriteStateSchema.parse(favoriteDomain.global.get());
+				const favoriteState = this.readFavoriteState(favoriteDomain);
 				const drop = new Set(favoriteIds);
 				const kept = favoriteState.favoriteSessionIds.filter((id) => !drop.has(id));
 				if (kept.length !== favoriteState.favoriteSessionIds.length) {
