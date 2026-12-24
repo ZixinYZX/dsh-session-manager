@@ -34,6 +34,19 @@ let directoryPickerRemote;
 let remoteGeneration = 0;
 let hostPlatform = "";
 
+/**
+ * 复用归档客户端提供的共享 document.body 观察器（单一观察器 + 选择器过滤）。
+ * 宿主提供的 helper 缺失或异常时返回 null，由调用方退回本地带过滤的观察器。
+ */
+function observeSharedBody(selector, onTouch) {
+	if (typeof clientHelpers?.observeBodyMutations !== "function") return null;
+	try {
+		const handle = clientHelpers.observeBodyMutations(selector, onTouch);
+		if (handle && typeof handle.disconnect === "function") return handle;
+	} catch {}
+	return null;
+}
+
 function getRemote() {
 	if (sessionManagerRemote !== undefined) return sessionManagerRemote;
 	try {
@@ -472,7 +485,8 @@ function installHeaderButton(ctx) {
 			sync();
 		});
 	};
-	const observer = typeof MutationObserver === "function" ? new MutationObserver((records) => {
+	const sharedObserver = observeSharedBody("[data-sidebar-workspace-header], [data-row-key]", schedule);
+	const observer = sharedObserver === null && typeof MutationObserver === "function" ? new MutationObserver((records) => {
 		if (relevant(records)) schedule();
 	}) : null;
 	if (observer !== null) observer.observe(document.body, { childList: true, subtree: true });
@@ -481,6 +495,7 @@ function installHeaderButton(ctx) {
 	sync();
 	return () => {
 		if (observer !== null) observer.disconnect();
+		sharedObserver?.disconnect();
 		if (typeof window !== "undefined" && typeof window.removeEventListener === "function") window.removeEventListener("resize", schedule);
 		if (typeof unsubscribe === "function") unsubscribe();
 		if (frame !== 0 && typeof cancelAnimationFrame === "function") cancelAnimationFrame(frame);
@@ -1251,8 +1266,30 @@ function installRelinkButton(ctx) {
 		});
 	};
 
+	/** 本地回退过滤器：只在「未分组」行（或其容器）增删时唤醒，不再因为页面任意 DOM 变化每帧全量扫描。 */
+	const touchesUngroupedRow = (records) => {
+		for (const record of records ?? []) {
+			const nodes = [...(record.addedNodes ?? []), ...(record.removedNodes ?? [])];
+			for (const node of nodes) {
+				if (!node || node.nodeType !== 1) continue;
+				if (typeof node.matches === "function" && node.matches(UNGROUPED_ROW_SELECTOR)) return true;
+				if (typeof node.closest === "function" && node.closest(UNGROUPED_ROW_SELECTOR) !== null) return true;
+				if (typeof node.querySelector === "function" && node.querySelector(UNGROUPED_ROW_SELECTOR) !== null) return true;
+			}
+			const target = record.target;
+			if (target && target.nodeType === 1) {
+				if (typeof target.matches === "function" && target.matches(UNGROUPED_ROW_SELECTOR)) return true;
+				if (typeof target.closest === "function" && target.closest(UNGROUPED_ROW_SELECTOR) !== null) return true;
+			}
+		}
+		return false;
+	};
+
 	body.addEventListener("click", onClick, true);
-	const observer = typeof MutationObserver === "function" ? new MutationObserver(() => schedule()) : null;
+	const sharedObserver = observeSharedBody(UNGROUPED_ROW_SELECTOR, schedule);
+	const observer = sharedObserver === null && typeof MutationObserver === "function"
+		? new MutationObserver((records) => { if (touchesUngroupedRow(records)) schedule(); })
+		: null;
 	if (observer !== null) observer.observe(body, { childList: true, subtree: true });
 	const unsubscribes = [];
 	if (sessionsList !== undefined && typeof sessionsList.subscribe === "function") unsubscribes.push(sessionsList.subscribe(schedule));
@@ -1262,6 +1299,7 @@ function installRelinkButton(ctx) {
 	return () => {
 		if (typeof body.removeEventListener === "function") body.removeEventListener("click", onClick, true);
 		if (observer !== null) observer.disconnect();
+		sharedObserver?.disconnect();
 		for (const unsubscribe of unsubscribes) unsubscribe();
 		if (typeof window !== "undefined" && typeof window.removeEventListener === "function") window.removeEventListener("resize", schedule);
 		if (frame !== 0 && typeof cancelAnimationFrame === "function") cancelAnimationFrame(frame);

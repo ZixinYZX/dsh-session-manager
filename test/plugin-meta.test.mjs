@@ -41,3 +41,16 @@ test("插件列表元信息与 Codex UI 一样从 locale 导出", async () => {
 		assert.ok(dshBadge[2].includes(badgeVersion), `${readmeFile} DSH badge URL 必须包含 ${badgeVersion}，实际: ${dshBadge[2]}`);
 	}
 });
+
+test("仓库地址与设置页的项目 / 反馈链接指向当前仓库", async () => {
+	const repo = "https://github.com/ZixinYZX/dsh-session-manager";
+	const manifest = JSON.parse(await readFile(new URL("../package.json", import.meta.url), "utf8"));
+	assert.equal(manifest.repository.url, `git+${repo}.git`);
+	assert.equal(manifest.homepage, `${repo}#readme`);
+	assert.equal(manifest.bugs.url, `${repo}/issues`);
+
+	const client = await readFile(new URL("../src/client.ts", import.meta.url), "utf8");
+	assert.ok(client.includes(`window.open("${repo}", "_blank", "noreferrer")`), "设置页「查看项目」链接必须指向当前仓库");
+	assert.ok(client.includes(`window.open("${repo}/issues", "_blank", "noreferrer")`), "设置页「问题反馈」链接必须指向当前仓库 Issues");
+	assert.equal(client.includes("MichengAI/dsh-archive-manager"), false, "设置页不应再残留旧仓库链接");
+});

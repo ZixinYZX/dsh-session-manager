@@ -144,11 +144,11 @@
   },
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/big-head-pigeon/dsh-session-manager.git"
+    "url": "git+https://github.com/ZixinYZX/dsh-session-manager.git"
   },
-  "homepage": "https://github.com/big-head-pigeon/dsh-session-manager#readme",
+  "homepage": "https://github.com/ZixinYZX/dsh-session-manager#readme",
   "bugs": {
-    "url": "https://github.com/big-head-pigeon/dsh-session-manager/issues"
+    "url": "https://github.com/ZixinYZX/dsh-session-manager/issues"
   },
   "keywords": [
     "deepseek",

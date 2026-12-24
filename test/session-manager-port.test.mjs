@@ -191,3 +191,122 @@ test("legacy Remote 贡献使用独立包名，避免与归档贡献的 dsh-sess
   const legacyPackage = legacy.match(/const SESSION_MANAGER_REMOTE = \{[\s\S]*?package: ([^,\n]+)/)?.[1] ?? "";
   assert.ok(legacyPackage.length > 0 && legacyPackage !== '"dsh-session-manager"', "legacy Remote 包名必须与归档贡献的 dsh-session-manager 区分");
 });
+
+function makeFakeDom() {
+  const body = { nodeType: 1, addEventListener() {}, removeEventListener() {} };
+  const element = () => ({
+    nodeType: 1,
+    type: "",
+    className: "",
+    style: {},
+    dataset: {},
+    innerHTML: "",
+    setAttribute() {},
+    addEventListener() {},
+    remove() {}
+  });
+  const doc = {
+    body,
+    head: { appendChild() {} },
+    documentElement: { appendChild() {} },
+    createElement(tag) {
+      return tag === "style" ? { textContent: "", remove() {} } : element();
+    },
+    querySelector: () => null,
+    querySelectorAll: () => []
+  };
+  return { doc, body };
+}
+
+async function withFakeLegacyDom(run) {
+  const prev = {
+    document: globalThis.document,
+    window: globalThis.window,
+    MutationObserver: globalThis.MutationObserver,
+    requestAnimationFrame: globalThis.requestAnimationFrame,
+    cancelAnimationFrame: globalThis.cancelAnimationFrame
+  };
+  const { doc, body } = makeFakeDom();
+  globalThis.document = doc;
+  globalThis.window = { addEventListener() {}, removeEventListener() {}, dispatchEvent() { return true; } };
+  globalThis.requestAnimationFrame = (fn) => { fn(); return 1; };
+  globalThis.cancelAnimationFrame = () => {};
+  try {
+    return await run({ doc, body });
+  } finally {
+    for (const [key, value] of Object.entries(prev)) {
+      if (value === undefined) delete globalThis[key];
+      else globalThis[key] = value;
+    }
+  }
+}
+
+test("未分组重链与标题删除按钮复用共享 body 观察器（带选择器过滤），不再自建无过滤 body 观察器", async () => {
+  await withFakeLegacyDom(async ({ doc }) => {
+    const observed = [];
+    const disconnected = [];
+    let observerConstructed = 0;
+    globalThis.MutationObserver = class {
+      constructor() { observerConstructed += 1; }
+      observe() {}
+      disconnect() {}
+    };
+    const { ctx, dispose } = makeClientContext();
+    installSessionManagerClient(ctx, {
+      showToast: () => {},
+      requestDelete: () => {},
+      deleteArchivedSessions: async () => ({ deletedSessionIds: [], skippedSessionIds: [], failures: [] }),
+      observeBodyMutations: (selector) => {
+        observed.push(selector);
+        return { disconnect() { disconnected.push(selector); } };
+      }
+    });
+    assert.ok(observed.includes('[data-row-key="workspace:"]'), "重链按钮应以未分组行选择器订阅共享观察器");
+    assert.ok(observed.some((selector) => selector.includes("[data-sidebar-workspace-header]")), "标题删除按钮应通过共享观察器监听头部锚点与行变化");
+    assert.equal(observerConstructed, 0, "提供共享观察器时不应再自建 document.body MutationObserver");
+    dispose();
+    for (const selector of observed) {
+      assert.ok(disconnected.includes(selector), `${selector} 的共享订阅必须在卸载时断开`);
+    }
+    assert.ok(doc);
+  });
+});
+
+test("无共享观察器时，未分组重链按钮的本地回退观察器只放行未分组行变更", async () => {
+  await withFakeLegacyDom(async ({ doc }) => {
+    const observers = [];
+    let rafCalls = 0;
+    globalThis.MutationObserver = class {
+      constructor(callback) { this.cb = callback; this.observed = []; observers.push(this); }
+      observe(target) { this.observed.push(target); }
+      disconnect() { this.disconnected = true; }
+    };
+    globalThis.requestAnimationFrame = (fn) => { rafCalls += 1; fn(); return 1; };
+    const { ctx, dispose } = makeClientContext();
+    installSessionManagerClient(ctx, {
+      showToast: () => {},
+      requestDelete: () => {},
+      deleteArchivedSessions: async () => ({ deletedSessionIds: [], skippedSessionIds: [], failures: [] })
+    });
+    const bodyObservers = observers.filter((observer) => observer.observed.includes(doc.body));
+    assert.ok(bodyObservers.length >= 2, "标题按钮与重链按钮各自挂上带过滤的本地回退观察器");
+    const textRecord = { target: doc.body, addedNodes: [{ nodeType: 3, textContent: "streamed" }], removedNodes: [] };
+    const rowEl = { nodeType: 1, matches: (selector) => selector === '[data-row-key="workspace:"]', closest: () => null, querySelector: () => null };
+    const rowRecord = { target: doc.body, addedNodes: [rowEl], removedNodes: [] };
+    const behaviors = bodyObservers.map((observer) => {
+      rafCalls = 0;
+      observer.cb([textRecord]);
+      const textTriggers = rafCalls;
+      rafCalls = 0;
+      observer.cb([rowRecord]);
+      const rowTriggers = rafCalls;
+      return { textTriggers, rowTriggers };
+    });
+    assert.ok(
+      behaviors.some((item) => item.textTriggers === 0 && item.rowTriggers >= 1),
+      "未分组重链按钮的回退观察器必须只对未分组行变更唤醒，不能对任意 DOM 变化每帧扫描"
+    );
+    dispose();
+    assert.ok(bodyObservers.every((observer) => observer.disconnected === true), "卸载时必须断开本地回退观察器");
+  });
+});
