@@ -24,14 +24,24 @@ type DeferredSessionCleanup = {
 	/** 已完成物理删除、待通知客户端的会话（保持删除顺序）。 */
 	notifications: string[];
 };
+/** 软删除批次中已移入回收站、待统一写入回收站存储域的条目。 */
+type TrashBatch = {
+	entries: TrashEntry[];
+	parentSessionId?: string;
+	/** 单条删除：每搬走一个会话立即落盘回收站条目，失败当场回滚该条文件。 */
+	commitImmediately?: boolean;
+};
 import { discoveryInvocations, searchInputSchema, previewInputSchema, extractConversation, findContentMatch, previewConversation } from "./archive-discovery.js";
-import { lstat, readdir, realpath, rm, rmdir, stat } from "node:fs/promises";
+import { cp, lstat, mkdir, readdir, realpath, rename, rm, rmdir, stat } from "node:fs/promises";
+import { randomUUID } from "node:crypto";
 import { basename, dirname, isAbsolute, join, normalize, parse, resolve } from "node:path";
 import { WorkspaceRegistry } from "@deepseek-ai/dsh-workspace";
 import { bindTypertRemote, Remote } from "@deepseek-ai/dsh-typert-protocol";
 import { sessionDir } from "@deepseek-ai/dsh-spill-local";
 import { defineDomain } from "@deepseek-ai/dsh-storage-domain";
 import { favoriteInputSchema, favoriteStateSchema, favoriteInvocations } from "./archive-organizer.js";
+import { collectTrashFamily, expiredTrashSessionIds, purgeTrashInputSchema, restoreTrashInputSchema, trashInvocations, trashStateSchema, trashEntryView } from "./trash-contract.js";
+import type { PurgeTrashResult, RestoreTrashResult, TrashBatchFailure, TrashEntriesResult, TrashEntry, TrashEntryView, TrashState } from "./trash-contract.js";
 import { cleanDeletedWorkspacesTargetSchema, deletedWorkspaceInvocations } from "./deleted-workspace-contract.js";
 import type { CleanDeletedWorkspacesFailure, CleanDeletedWorkspacesResult, DeletedWorkspaceDiagnosis, DeletedWorkspaceResidual } from "./deleted-workspace-contract.js";
 import { archivedWorkspacesStateSchema, restoreWorkspaceHistoryInputSchema, workspaceArchiveInputSchema, workspaceArchiveInvocations } from "./workspace-archive-contract.js";
@@ -47,6 +57,10 @@ const favoriteDomainSpec = defineDomain({
 const archivedWorkspacesDomainSpec = defineDomain({
 	name: "archive_manager_workspaces", version: 1, tables: {},
 	global: { schema: archivedWorkspacesStateSchema as unknown as DomainGlobalSpec<ArchivedWorkspacesState>["schema"], initial: { archivedWorkspaces: [] as ArchivedWorkspaceEntry[] } },
+});
+const trashDomainSpec = defineDomain({
+	name: "archive_manager_trash", version: 1, tables: {},
+	global: { schema: trashStateSchema as unknown as DomainGlobalSpec<TrashState>["schema"], initial: { entries: [] as TrashEntry[] } },
 });
 //#region lib/types/index.js
 /**
@@ -158,11 +172,90 @@ async function estimatePathSize(path: string): Promise<number> {
 	return 0;
 }
 
+/** 从官方投影缓存快照里读取会话标题，读不到时返回 undefined。 */
+function sessionTitleFromCache(snapshot: unknown): string | undefined {
+	const values = snapshot && typeof snapshot === "object" ? (snapshot as { values?: unknown }).values : undefined;
+	if (!values || typeof values !== "object") return undefined;
+	const raw = (values as Record<string, unknown>).title;
+	if (typeof raw === "string" && raw.trim() !== "") return raw;
+	if (raw && typeof raw === "object") {
+		const recordValue = raw as { text?: unknown; title?: unknown; value?: unknown };
+		const candidate = recordValue.text ?? recordValue.title ?? recordValue.value;
+		if (typeof candidate === "string" && candidate.trim() !== "") return candidate;
+	}
+	return undefined;
+}
+
 class PersistenceStillPresentError extends Error {
 	constructor(sessionId: string) {
 		super(`session "${sessionId}" is still present in persistence after artifact removal`);
 		this.name = "PersistenceStillPresentError";
 	}
+}
+
+type TranscriptOwner = {
+	ctx: {
+		get(name: "sessionPersistence"): PersistenceCompat | undefined;
+		logger?: { warn?(...args: unknown[]): void };
+	};
+	headers?: Map<string, Header>;
+	readSessionHeader(id: string): Promise<Header>;
+};
+
+/**
+ * 解析并校验会话转录工件：JSONL 后端归属整个会话目录，其他后端只归属定位到的工件文件。
+ * 校验失败时抛出与原删除流程一致的 `cannot delete ... cleanup of ... failed` 错误。
+ */
+async function resolveTranscriptTarget(owner: TranscriptOwner, sessionId: string) {
+	const persistence = owner.ctx.get("sessionPersistence");
+	if (persistence === void 0 || typeof persistence.locate !== "function") {
+		throw new Error(
+			`cannot delete session "${sessionId}": the session persistence backend does not expose locate() to resolve its transcript artifact`,
+		);
+	}
+	// 列表里已有头部时不再读转录。宿主恢复校验抛出的合成 tool/result
+	// 发生在读取阶段，不能挡在 rm 之前。
+	const header = owner.headers?.get(sessionId) ?? await owner.readSessionHeader(sessionId);
+	const location = persistence.locate(header);
+	if (location === void 0 || typeof location.path !== "string") {
+		throw new Error(
+			`cannot delete session "${sessionId}": the session persistence backend could not resolve its transcript artifact`,
+		);
+	}
+	let target: { path: string; kind: string; directory: boolean } = { path: location.path, kind: "transcript artifact", directory: false };
+	try {
+		const directory = jsonlSessionDirectory(persistence, header, location);
+		if (directory !== void 0) {
+			target = { path: directory, kind: "session directory", directory: true };
+			// The configured storage root may itself be an intentional alias, but
+			// project/session links must not redirect recursive deletion elsewhere.
+			// These checks assume trusted, stable storage ancestors; lstat + rm
+			// is not an atomic defense against another process swapping directories.
+			for (const path of [dirname(directory), directory]) {
+				let stat;
+				try {
+					stat = await lstat(path);
+				} catch (error) {
+					if (errorCode(error) === "ENOENT") continue; // Already removed on an earlier attempt.
+					throw error;
+				}
+				if (stat.isSymbolicLink())
+					throw new Error(`refusing to delete through symbolic link "${path}"`);
+				if (!stat.isDirectory())
+					throw new Error(`expected session storage directory "${path}"`);
+			}
+		} else if (isJsonlPersistence(persistence)) {
+			owner.ctx.logger?.warn?.(
+				`archive-manager: session "${sessionId}": JSONL directory ownership could not be verified; falling back to artifact-only deletion at "${location.path}" (parent directory retained)`,
+			);
+		}
+	} catch (error) {
+		const message = `cannot delete session "${sessionId}": cleanup of ${target.kind} "${target.path}" failed; bookkeeping retained for retry`;
+		const detail = `${message}: ${String(error)}`;
+		owner.ctx.logger?.warn?.(`archive-manager: ${detail}`);
+		throw new Error(detail, { cause: error });
+	}
+	return { persistence, header, target };
 }
 
 function deletionFailureMessage(error: unknown) {
@@ -208,6 +301,9 @@ const ARCHIVE_REMOTE_METHODS = [
 	"diagnoseReattachableWorkspaces",
 	"restoreWorkspaceHistory",
 	"moveSessionToWorkspace",
+	"trashEntries",
+	"restoreTrashedSessions",
+	"purgeTrashedSessions",
 ] as const;
 function markRemoteMethod(instance: object, method: string) {
 	// 模拟 TS 装饰器管线 `@Remote(method)`：`Remote` 返回标准方法装饰器，
@@ -378,6 +474,7 @@ const ARCHIVE_MANAGER_INVOCATIONS = [
 	...discoveryInvocations(),
 	...deletedWorkspaceInvocations(),
 	...workspaceArchiveInvocations(),
+	...trashInvocations(),
 	{
 		id: "dsh-session-manager#workspaceRegistry/unarchiveSession",
 		service: "workspaceRegistry",
@@ -581,6 +678,7 @@ var ArchiveWorkspaceRegistry = class extends (WorkspaceRegistry as unknown as Re
 	];
 	declare typertRemote: TypertGatewayBinding<this>;
 	declare favoriteDomainPromise: Promise<Domain<typeof favoriteDomainSpec>> | undefined;
+	declare trashDomainPromise: Promise<Domain<typeof trashDomainSpec>> | undefined;
 	declare archivedWorkspacesDomainPromise: Promise<Domain<typeof archivedWorkspacesDomainSpec>> | undefined;
 	constructor(ctx: Context) {
 		super(ctx);
@@ -754,6 +852,193 @@ var ArchiveWorkspaceRegistry = class extends (WorkspaceRegistry as unknown as Re
 			}).catch((error) => { this.favoriteDomainPromise = undefined; throw error; });
 		}
 		return this.favoriteDomainPromise;
+	}
+	/** 回收站存储域：记录已软删除会话的原路径、头部与删除前状态。 */
+	async trashDomain() {
+		if (!this.trashDomainPromise) {
+			this.trashDomainPromise = this.ctx.storageDomain.open(trashDomainSpec).then((domain) => {
+				this.ctx.effect(() => () => domain.close(), "archive-manager: 回收站存储关闭");
+				return domain;
+			}).catch((error) => { this.trashDomainPromise = undefined; throw error; });
+		}
+		return this.trashDomainPromise;
+	}
+	private readTrashState(domain: Domain<typeof trashDomainSpec>): TrashState {
+		return trashStateSchema.parse(domain.global.get() ?? { entries: [] });
+	}
+	/** 列出回收站条目（按删除时间倒序），附带回收站内工件是否仍存在。 */
+	async trashEntries(): Promise<TrashEntriesResult> {
+		return this.enqueueOperation(async () => {
+			const domain = await this.trashDomain();
+			const state = this.readTrashState(domain);
+			const entries: TrashEntryView[] = [];
+			for (const entry of state.entries) {
+				const missing = !(await pathExists(entry.storedPath));
+				entries.push(trashEntryView(entry, missing));
+			}
+			entries.sort((left, right) => right.deletedAt - left.deletedAt);
+			return { entries };
+		});
+	}
+	/** 从回收站恢复会话：文件搬回原位、重建头部索引并还原工作区记账、归档/置顶与收藏状态。 */
+	async restoreTrashedSessions(input: unknown): Promise<RestoreTrashResult> {
+		const { sessionIds } = restoreTrashInputSchema.parse(input);
+		return this.enqueueOperation(async () => {
+			const domain = await this.trashDomain();
+			const state = this.readTrashState(domain);
+			const byId = new Map(state.entries.map((entry) => [entry.sessionId, entry]));
+			const orderedIds = collectTrashFamily(state.entries, sessionIds);
+			const restoredSessionIds: string[] = [];
+			const skippedSessionIds: string[] = [];
+			const failures: TrashBatchFailure[] = [];
+			const removedIds = new Set<string>();
+			for (const sessionId of orderedIds) {
+				const entry = byId.get(sessionId);
+				if (entry === undefined) {
+					failures.push({ sessionId, message: "回收站中没有该会话" });
+					continue;
+				}
+				try {
+					// 回收站中的会话已被 forgetIndexedSession 移出内存索引；仍驻留或已在索引里说明它已存在。
+					if (this.ctx.get("sessions")?.get(sessionId) !== undefined || this.headers.has(sessionId)) {
+						skippedSessionIds.push(sessionId);
+						continue;
+					}
+					if (!(await pathExists(entry.storedPath))) {
+						failures.push({ sessionId, message: "回收站中的会话文件已丢失，无法恢复" });
+						continue;
+					}
+					if (await pathExists(entry.originalPath)) {
+						failures.push({ sessionId, message: "原位置已存在同名文件，无法恢复" });
+						continue;
+					}
+					let header: Header;
+					try {
+						const parsed: unknown = JSON.parse(entry.headerJson);
+						if (!parsed || typeof parsed !== "object" || typeof (parsed as { id?: unknown }).id !== "string") throw new TypeError("invalid header");
+						header = parsed as Header;
+					} catch {
+						failures.push({ sessionId, message: "会话头部信息无效，无法恢复" });
+						continue;
+					}
+					await mkdir(dirname(entry.originalPath), { recursive: true });
+					await this.movePath(entry.storedPath, entry.originalPath);
+					try {
+						await this.indexHeaders([header]);
+					} catch (error) {
+						// 文件已回到原位，索引失败不撤销恢复：刷新或重启后宿主会再次发现该会话。
+						this.ctx.logger.warn(`archive-manager: indexing restored session "${sessionId}" failed: ${String(error)}`);
+					}
+					if (entry.workspaceId !== undefined) {
+						const entity = this.entities.get(entry.workspaceId);
+						if (entity !== undefined) {
+							try {
+								await entity.attachSession(sessionId);
+							} catch (error) {
+								this.ctx.logger.warn(`archive-manager: reattaching restored session "${sessionId}" to workspace "${entry.workspaceId}" failed: ${String(error)}`);
+							}
+						}
+					}
+					if (entry.archived) {
+						const current = this.requireState();
+						if (!current.archivedSessionIds.includes(sessionId)) {
+							await this.setState({
+								...current,
+								archivedSessionIds: [...current.archivedSessionIds, sessionId],
+								pinnedSessionIds: current.pinnedSessionIds.filter((id) => id !== sessionId),
+							});
+						}
+					} else if (entry.pinned) {
+						const current = this.requireState();
+						if (!current.pinnedSessionIds.includes(sessionId)) {
+							await this.setState({ ...current, pinnedSessionIds: [sessionId, ...current.pinnedSessionIds] });
+						}
+					}
+					if (entry.favorite) {
+						try {
+							const favoriteDomain = await this.favoriteDomain();
+							const favoriteState = favoriteStateSchema.parse(favoriteDomain.global.get());
+							if (!favoriteState.favoriteSessionIds.includes(sessionId)) {
+								await favoriteDomain.global.set({ favoriteSessionIds: [...favoriteState.favoriteSessionIds, sessionId] });
+							}
+						} catch (error) {
+							this.ctx.logger.warn(`archive-manager: restoring favorite flag for "${sessionId}" failed: ${String(error)}`);
+						}
+					}
+					removedIds.add(sessionId);
+					restoredSessionIds.push(sessionId);
+					await rm(dirname(entry.storedPath), { recursive: true, force: true }).catch(() => {});
+				} catch (error) {
+					failures.push({ sessionId, message: deletionFailureMessage(error) });
+				}
+			}
+			if (removedIds.size > 0) {
+				try {
+					await domain.global.set(trashStateSchema.parse({ entries: state.entries.filter((entry) => !removedIds.has(entry.sessionId)) }));
+				} catch (error) {
+					this.ctx.logger.warn(`archive-manager: updating trash state after restore failed: ${String(error)}`);
+				}
+			}
+			return { restoredSessionIds, skippedSessionIds, failures };
+		});
+	}
+	/** 彻底删除回收站条目（含子代理级联）；指定 `all: true` 时清空整个回收站。 */
+	async purgeTrashedSessions(input: unknown): Promise<PurgeTrashResult> {
+		const target = purgeTrashInputSchema.parse(input);
+		return this.enqueueOperation(async () => {
+			const domain = await this.trashDomain();
+			const state = this.readTrashState(domain);
+			const requested = target.all === true ? state.entries.map((entry) => entry.sessionId) : collectTrashFamily(state.entries, target.sessionIds ?? []);
+			return this.purgeTrashEntries(domain, state, requested);
+		});
+	}
+	/** 内部：按给定会话（含其回收站内子代理）批量彻底删除并写回状态。调用方必须已持有操作链。 */
+	private async purgeTrashEntries(domain: Domain<typeof trashDomainSpec>, state: TrashState, requested: readonly string[]): Promise<PurgeTrashResult> {
+		const byId = new Map(state.entries.map((entry) => [entry.sessionId, entry]));
+		const purgedSessionIds: string[] = [];
+		const failures: TrashBatchFailure[] = [];
+		const removedIds = new Set<string>();
+		for (const sessionId of requested) {
+			const entry = byId.get(sessionId);
+			if (entry === undefined) {
+				failures.push({ sessionId, message: "回收站中没有该会话" });
+				continue;
+			}
+			try {
+				await rm(entry.storedPath, { recursive: true, force: true });
+				// 每个条目独占 <回收站根目录>/<uuid>/ 子目录，artifact 搬走后一并清理空目录。
+				await rm(dirname(entry.storedPath), { recursive: true, force: true }).catch(() => {});
+				removedIds.add(sessionId);
+				purgedSessionIds.push(sessionId);
+			} catch (error) {
+				failures.push({ sessionId, message: deletionFailureMessage(error) });
+			}
+		}
+		if (removedIds.size > 0) {
+			try {
+				await domain.global.set(trashStateSchema.parse({ entries: state.entries.filter((entry) => !removedIds.has(entry.sessionId)) }));
+			} catch (error) {
+				const message = deletionFailureMessage(error);
+				for (const sessionId of purgedSessionIds.splice(0)) failures.push({ sessionId, message });
+			}
+		}
+		return { purgedSessionIds, failures };
+	}
+	/** 定期清理超过保留天数的回收站条目；`retentionDays <= 0` 表示永久保留。 */
+	async sweepExpiredTrash(retentionDays: number, now: number = Date.now()): Promise<string[]> {
+		if (!Number.isInteger(retentionDays) || retentionDays < 1) return [];
+		return this.enqueueOperation(async () => {
+			const domain = await this.trashDomain();
+			const state = this.readTrashState(domain);
+			const expired = expiredTrashSessionIds(state.entries, retentionDays, now);
+			if (expired.length === 0) return [];
+			const requested = collectTrashFamily(state.entries, expired);
+			const result = await this.purgeTrashEntries(domain, state, requested);
+			for (const failure of result.failures) {
+				this.ctx.logger.warn(`archive-manager: expired trash cleanup for "${failure.sessionId}" failed: ${failure.message}`);
+			}
+			return result.purgedSessionIds;
+		});
 	}
 	/** 返回宿主保存的收藏；读取时清理已确认不存在的会话。 */
 	async favoriteSessions() {
@@ -1060,12 +1345,13 @@ var ArchiveWorkspaceRegistry = class extends (WorkspaceRegistry as unknown as Re
 	async deleteArchivedSessions(target: unknown) {
 		return this.enqueueOperation(async () => {
 			const requestedSessionIds = this.archivedSessionIdsForTarget(target);
-			const deletedSessionIds = [];
-			const skippedSessionIds = [];
-			const failures = [];
-			// 整批共用一份缓冲：物理清理逐条做，持久化域写入与客户端移除通知
+			const deletedSessionIds: string[] = [];
+			const skippedSessionIds: string[] = [];
+			const failures: { sessionId: string; message: string }[] = [];
+			// 整批共用一份缓冲：物理搬运逐条做，持久化域写入与客户端移除通知
 			// 在最后统一提交，避免每条会话都广播一次工作区状态（见 #142）。
 			const deferred: DeferredSessionCleanup = { bookkeeping: [], notifications: [] };
+			const trash: TrashBatch = { entries: [] };
 			// 只给本批级联枚举复用，避免每个目标重复读取存储列表。
 			let descendantHeaders: Header[] | undefined;
 			try {
@@ -1076,13 +1362,33 @@ var ArchiveWorkspaceRegistry = class extends (WorkspaceRegistry as unknown as Re
 				);
 			}
 			for (const sessionId of requestedSessionIds) {
+				const trashStart = trash.entries.length;
 				try {
-					const result = await this.deleteSessionCore(sessionId, descendantHeaders, deferred);
+					const result = await this.deleteSessionCore(sessionId, descendantHeaders, deferred, trash);
 					if (result?.skipped) skippedSessionIds.push(sessionId);
 					else deletedSessionIds.push(sessionId);
 				} catch (error) {
+					// 单条失败时只回滚本条（含级联子代理）已移入回收站的文件，不影响其他会话。
+					await this.rollbackTrashEntries(trash.entries.splice(trashStart));
 					failures.push({ sessionId, message: deletionFailureMessage(error) });
 				}
+			}
+			const trashFailures = await this.commitTrashEntries(trash.entries);
+			if (trashFailures.length > 0) {
+				// 回收站元数据写入失败：回滚已搬走的文件，不提交任何记账与移除通知，让用户可重试。
+				await this.rollbackTrashEntries(trash.entries);
+				failures.push(...trashFailures);
+				for (const id of [...deletedSessionIds, ...skippedSessionIds]) {
+					if (!trashFailures.some((failure) => failure.sessionId === id)) {
+						failures.push({ sessionId: id, message: trashFailures[0]?.message ?? "回收站记录写入失败" });
+					}
+				}
+				return {
+					requestedSessionIds,
+					deletedSessionIds: [],
+					skippedSessionIds: [],
+					failures,
+				};
 			}
 			failures.push(...await this.flushDeferredSessionCleanup(deferred));
 			return {
@@ -1190,12 +1496,19 @@ var ArchiveWorkspaceRegistry = class extends (WorkspaceRegistry as unknown as Re
 	 */
 	async deleteSession(sessionId: string) {
 		return this.enqueueOperation(async () => {
-			await this.deleteSessionCore(sessionId);
+			const trash: TrashBatch = { entries: [], commitImmediately: true };
+			try {
+				await this.deleteSessionCore(sessionId, undefined, undefined, trash);
+			} catch (error) {
+				// 仅回滚尚未提交回收站记录的文件（行内提交失败已在入口处回滚过）。
+				await this.rollbackTrashEntries(trash.entries);
+				throw error;
+			}
 			return { deleted: true };
 		});
 	}
 	/** 串行化后的删除主体（级联路径复用：它已持有操作链，绝不能再入队）。 */
-	async deleteSessionCore(sessionId: string, descendantHeaders?: Header[], deferred?: DeferredSessionCleanup) {
+	async deleteSessionCore(sessionId: string, descendantHeaders?: Header[], deferred?: DeferredSessionCleanup, trash?: TrashBatch) {
 		if (!(await this.sessionKnown(sessionId))) {
 			await this.cleanupUnknownArchivedSession(sessionId, deferred);
 			return { deleted: true, skipped: true, deletedDescendantIds: [] as string[] };
@@ -1234,9 +1547,25 @@ var ArchiveWorkspaceRegistry = class extends (WorkspaceRegistry as unknown as Re
 		}
 		const projCache = this.ctx.get("sessionProjectionCache");
 		if (projCache !== void 0) await projCache.requireTable().delete(sessionId);
-		const deletedDescendantIds = await this.deleteDescendants(sessionId, descendantHeaders, deferred);
+		const deletedDescendantIds = await this.deleteDescendants(sessionId, descendantHeaders, deferred, trash);
 		await this.cleanSpill(sessionId);
-		await this.removeTranscriptDirectory(sessionId);
+		if (trash !== void 0) {
+			// 软删除：把会话工件搬进回收站并记录条目；单条删除逐条落盘，批量路径最后统一提交。
+			const entry = await this.trashSessionEntry(sessionId, trash.parentSessionId);
+			if (entry !== void 0) {
+				if (trash.commitImmediately === true) {
+					const trashFailures = await this.commitTrashEntries([entry]);
+					if (trashFailures.length > 0) {
+						await this.rollbackTrashEntries([entry]);
+						throw new Error(trashFailures[0].message);
+					}
+				} else {
+					trash.entries.push(entry);
+				}
+			}
+		} else {
+			await this.removeTranscriptDirectory(sessionId);
+		}
 		// 只有物理工件删除成功后才能提交记账清理；否则批量目标会因归档标记
 		// 或工作区记账提前消失而无法重试。批量路径把这一步交给整批统一提交。
 		if (deferred !== void 0) {
@@ -1269,48 +1598,8 @@ var ArchiveWorkspaceRegistry = class extends (WorkspaceRegistry as unknown as Re
 	}
 	/** 官方 JSONL 已知布局清理会话专属目录；其他后端只删除定位到的工件。 */
 	async removeTranscriptDirectory(sessionId: string) {
-		const persistence = this.ctx.get("sessionPersistence");
-		if (persistence === void 0 || typeof persistence.locate !== "function") {
-			throw new Error(
-				`cannot delete session "${sessionId}": the session persistence backend does not expose locate() to resolve its transcript artifact`,
-			);
-		}
-		// 列表里已有头部时不再读转录。宿主恢复校验抛出的合成 tool/result
-		// 发生在读取阶段，不能挡在 rm 之前。
-		const header = this.headers?.get(sessionId) ?? await this.readSessionHeader(sessionId);
-		const location = persistence.locate(header);
-		if (location === void 0 || typeof location.path !== "string") {
-			throw new Error(
-				`cannot delete session "${sessionId}": the session persistence backend could not resolve its transcript artifact`,
-			);
-		}
-		let target = { path: location.path, kind: "transcript artifact" };
+		const { persistence, target } = await resolveTranscriptTarget(this, sessionId);
 		try {
-			const directory = jsonlSessionDirectory(persistence, header, location);
-			if (directory !== void 0) {
-				target = { path: directory, kind: "session directory" };
-				// The configured storage root may itself be an intentional alias, but
-				// project/session links must not redirect recursive deletion elsewhere.
-				// These checks assume trusted, stable storage ancestors; lstat + rm
-				// is not an atomic defense against another process swapping directories.
-				for (const path of [dirname(directory), directory]) {
-					let stat;
-					try {
-						stat = await lstat(path);
-					} catch (error) {
-						if (errorCode(error) === "ENOENT") continue; // Already removed on an earlier attempt.
-						throw error;
-					}
-					if (stat.isSymbolicLink())
-						throw new Error(`refusing to delete through symbolic link "${path}"`);
-					if (!stat.isDirectory())
-						throw new Error(`expected session storage directory "${path}"`);
-				}
-			} else if (isJsonlPersistence(persistence)) {
-				this.ctx.logger.warn(
-					`archive-manager: session "${sessionId}": JSONL directory ownership could not be verified; falling back to artifact-only deletion at "${location.path}" (parent directory retained)`,
-				);
-			}
 			const existed = await pathExists(target.path);
 			await rm(target.path, { recursive: true, force: true });
 			// stat 不读日志。它抛错只说明无法自证，不能当成已经删掉。
@@ -1341,6 +1630,171 @@ var ArchiveWorkspaceRegistry = class extends (WorkspaceRegistry as unknown as Re
 			throw new Error(detail, { cause: error });
 		}
 	}
+	/** 回收站根目录：JSONL 后端放在存储根目录的同级目录，其他后端放在工件所在目录下。 */
+	trashBaseDirectory(persistence: PersistenceCompat | undefined, artifactPath: string) {
+		const root = persistence?.root ?? persistence?.config?.root;
+		if (typeof root === "string" && isAbsolute(root)) return join(dirname(resolve(root)), "session-manager-trash");
+		return join(dirname(artifactPath), "session-manager-trash");
+	}
+	/** 同盘 rename；跨盘（EXDEV）回退为递归复制后删除源。 */
+	private async movePath(source: string, destination: string) {
+		try {
+			await rename(source, destination);
+		} catch (error) {
+			if (errorCode(error) !== "EXDEV") throw error;
+			await cp(source, destination, { recursive: true, force: true });
+			await rm(source, { recursive: true, force: true });
+		}
+	}
+	/**
+	 * 把转录工件移动到回收站目录并返回存放位置与大小；工件本来就不存在时返回 undefined，
+	 * 让调用方按幽灵会话清理（与旧删除流程的 stat 校验语义保持一致）。
+	 */
+	private async trashTranscript(sessionId: string, target: { path: string; kind: string; directory: boolean }) {
+		const persistence = this.ctx.get("sessionPersistence");
+		const existed = await pathExists(target.path);
+		if (!existed) {
+			if (persistence !== void 0 && typeof persistence.stat === "function") {
+				try {
+					const postStat = await persistence.stat(sessionId);
+					if (postStat !== void 0) throw new PersistenceStillPresentError(sessionId);
+				} catch (error) {
+					if (error instanceof PersistenceStillPresentError) throw error;
+					throw new Error(
+						`cannot delete session "${sessionId}": stat failed and "${target.path}" was not a present artifact removed by this deletion`,
+					);
+				}
+			}
+			return void 0;
+		}
+		const sizeBytes = await estimatePathSize(target.path);
+		const storedPath = join(
+			this.trashBaseDirectory(persistence, target.path),
+			randomUUID(),
+			target.directory ? "session" : basename(target.path),
+		);
+		try {
+			await mkdir(dirname(storedPath), { recursive: true });
+			await this.movePath(target.path, storedPath);
+			if (persistence !== void 0 && typeof persistence.stat === "function") {
+				try {
+					const postStat = await persistence.stat(sessionId);
+					if (postStat !== void 0) {
+						// 移走后宿主仍认为会话存在：尽量搬回原处，避免既进回收站又留在宿主导航里。
+						await this.movePath(storedPath, target.path).catch(() => {});
+						throw new PersistenceStillPresentError(sessionId);
+					}
+				} catch (error) {
+					if (error instanceof PersistenceStillPresentError) throw error;
+					const gone = !(await pathExists(target.path));
+					if (!gone) {
+						throw new Error(
+							`cannot verify removal of session "${sessionId}": stat failed and "${target.path}" was not removed by moving it to trash`,
+						);
+					}
+					this.ctx.logger.warn(
+						`archive-manager: session "${sessionId}" stat check after moving to trash failed; removal confirmed because "${target.path}" existed before and is gone now: ${String(error)}`,
+					);
+				}
+			}
+		} catch (error) {
+			const message = `cannot delete session "${sessionId}": cleanup of ${target.kind} "${target.path}" failed; bookkeeping retained for retry`;
+			const detail = `${message}: ${String(error)}`;
+			this.ctx.logger.warn(`archive-manager: ${detail}`);
+			throw new Error(detail, { cause: error });
+		}
+		return { storedPath, sizeBytes, kind: target.directory ? ("directory" as const) : ("file" as const) };
+	}
+	/** 把单个会话搬进回收站并生成条目（含删除前的工作区、归档、置顶与收藏状态）。 */
+	private async trashSessionEntry(sessionId: string, parentSessionId?: string): Promise<TrashEntry | undefined> {
+		const { header, target } = await resolveTranscriptTarget(this as unknown as TranscriptOwner, sessionId);
+		const moved = await this.trashTranscript(sessionId, target);
+		if (moved === void 0) return void 0;
+		const state = this.requireState();
+		let favorite = false;
+		try {
+			const favoriteDomain = await this.favoriteDomain();
+			favorite = favoriteStateSchema.parse(favoriteDomain.global.get()).favoriteSessionIds.includes(sessionId);
+		} catch (error) {
+			this.ctx.logger.warn(`archive-manager: reading favorite flag for trashed session "${sessionId}" failed: ${String(error)}`);
+		}
+		let title: string | undefined;
+		try {
+			title = sessionTitleFromCache(this.readCachedProjections(header, ["title"]));
+		} catch {}
+		return {
+			sessionId,
+			deletedAt: Date.now(),
+			originalPath: target.path,
+			storedPath: moved.storedPath,
+			kind: moved.kind,
+			headerJson: JSON.stringify(header),
+			title,
+			cwd: typeof header.cwd === "string" ? header.cwd : void 0,
+			workspaceId: this.findWorkspaceIdForSession(sessionId),
+			archived: state.archivedSessionIds.includes(sessionId),
+			pinned: Array.isArray(state.pinnedSessionIds) && state.pinnedSessionIds.includes(sessionId),
+			favorite,
+			sizeBytes: moved.sizeBytes,
+			parentSessionId,
+		};
+	}
+	/** 查找会话当前归属的工作区 ID（未归属时返回 undefined）。 */
+	findWorkspaceIdForSession(sessionId: string): string | undefined {
+		const state = this.requireState();
+		const table = this.requireTable();
+		for (const workspaceId of state.workspaceIds) {
+			if (table.get(workspaceId)?.sessionIds.includes(sessionId)) return workspaceId;
+		}
+		return void 0;
+	}
+	/**
+	 * 把本批新移入回收站的条目写入回收站存储域，并从收藏集合移除已删除会话。
+	 * 写入失败时返回每条会话的失败原因，由调用方回滚已搬走的文件。
+	 */
+	private async commitTrashEntries(entries: readonly TrashEntry[]): Promise<TrashBatchFailure[]> {
+		if (entries.length === 0) return [];
+		try {
+			const domain = await this.trashDomain();
+			const state = this.readTrashState(domain);
+			const fresh = new Set(entries.map((entry) => entry.sessionId));
+			const next = trashStateSchema.parse({
+				entries: [...state.entries.filter((entry) => !fresh.has(entry.sessionId)), ...entries],
+			});
+			await domain.global.set(next);
+		} catch (error) {
+			const message = errorMessage(error).slice(0, 400);
+			return entries.map((entry) => ({ sessionId: entry.sessionId, message }));
+		}
+		const favoriteIds = entries.filter((entry) => entry.favorite).map((entry) => entry.sessionId);
+		if (favoriteIds.length > 0) {
+			try {
+				const favoriteDomain = await this.favoriteDomain();
+				const favoriteState = favoriteStateSchema.parse(favoriteDomain.global.get());
+				const drop = new Set(favoriteIds);
+				const kept = favoriteState.favoriteSessionIds.filter((id) => !drop.has(id));
+				if (kept.length !== favoriteState.favoriteSessionIds.length) {
+					await favoriteDomain.global.set({ favoriteSessionIds: kept });
+				}
+			} catch (error) {
+				this.ctx.logger.warn(`archive-manager: removing trashed sessions from favorites failed: ${String(error)}`);
+			}
+		}
+		return [];
+	}
+	/** 回收站条目写入失败或删除中途出错时，把已经搬走的文件按逆序搬回原位置。 */
+	private async rollbackTrashEntries(entries: readonly TrashEntry[]) {
+		for (const entry of [...entries].reverse()) {
+			try {
+				if (!(await pathExists(entry.storedPath)) || (await pathExists(entry.originalPath))) continue;
+				await mkdir(dirname(entry.originalPath), { recursive: true });
+				await this.movePath(entry.storedPath, entry.originalPath);
+				await rm(dirname(entry.storedPath), { recursive: true, force: true }).catch(() => {});
+			} catch (error) {
+				this.ctx.logger.warn(`archive-manager: rollback trashed session "${entry.sessionId}" failed: ${String(error)}`);
+			}
+		}
+	}
 	/** 把 id 从每个工作区记录中移除，并刷新实体快照。 */
 	async removeFromWorkspaceAccounts(sessionId: string) {
 		await this.removeFromWorkspaceAccountsFor([sessionId]);
@@ -1365,7 +1819,7 @@ var ArchiveWorkspaceRegistry = class extends (WorkspaceRegistry as unknown as Re
 	/** 尽力而为的级联删除：删除 `sessionId` 的 SUBAGENT 子会话。
 	 * 仅头部标记 `origin: "subagent"` 的会话参与：单凭 `parentSession` 有歧义
 	 *（fork 分支也携带它），而 fork 分支是独立的用户会话，绝不能被级联删除。 */
-	async deleteDescendants(sessionId: string, storedHeaders?: Header[], deferred?: DeferredSessionCleanup): Promise<string[]> {
+	async deleteDescendants(sessionId: string, storedHeaders?: Header[], deferred?: DeferredSessionCleanup, trash?: TrashBatch): Promise<string[]> {
 		const deletedIds: string[] = [];
 		try {
 			const descendants = [];
@@ -1395,7 +1849,8 @@ var ArchiveWorkspaceRegistry = class extends (WorkspaceRegistry as unknown as Re
 			for (const childId of descendants) {
 				try {
 					if (!(await this.sessionKnown(childId))) continue;
-					const result = await this.deleteSessionCore(childId, storedHeaders, deferred);
+					const childTrash: TrashBatch | undefined = trash === void 0 ? void 0 : { entries: trash.entries, parentSessionId: sessionId, commitImmediately: trash.commitImmediately };
+					const result = await this.deleteSessionCore(childId, storedHeaders, deferred, childTrash);
 					if (!result.skipped) {
 						deletedIds.push(childId);
 						if (result.deletedDescendantIds.length > 0) {

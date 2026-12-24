@@ -51,7 +51,7 @@ async function exists(path: string): Promise<boolean> {
 
 try {
 	await build({
-		entryPoints: ["contracts.ts", "index.ts", "workspace.ts", "projcache.ts", "host-install.ts", "plugin-settings.ts", "sidebar-entry.ts", "archive-experience.ts", "archive-organizer.ts", "archive-discovery.ts", "cache-rebuild.ts", "cache-rebuild-contract.ts", "cache-rebuild-client.ts", "deleted-workspace-contract.ts", "workspace-archive-contract.ts", "session-move.ts", "session-lifecycle.ts", "legacy/session-manager.ts"].map((file) => join(sourceDirectory, file)),
+		entryPoints: ["contracts.ts", "index.ts", "workspace.ts", "projcache.ts", "host-install.ts", "plugin-settings.ts", "sidebar-entry.ts", "archive-experience.ts", "archive-organizer.ts", "archive-discovery.ts", "cache-rebuild.ts", "cache-rebuild-contract.ts", "cache-rebuild-client.ts", "deleted-workspace-contract.ts", "workspace-archive-contract.ts", "trash-contract.ts", "idle-auto-archive.ts", "session-move.ts", "session-lifecycle.ts", "legacy/session-manager.ts"].map((file) => join(sourceDirectory, file)),
 		outdir: stagingDirectory,
 		outbase: sourceDirectory,
 		bundle: false,

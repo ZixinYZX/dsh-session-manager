@@ -575,3 +575,102 @@ test('setupSidebarEntry 兼容真实 Cordis Context 延迟提供、缺失 inject
   assert.deepEqual(observedLocations, ['both'])
   debounceCtrl.destroy()
 })
+
+test('闲置自动归档与回收站保留天数：Config 默认值、控制器读写回滚与设置卡数字框', async () => {
+  const defaults = resolveConfig({ Config: HostConfig }, {});
+  assert.equal(defaults.autoArchiveIdleDays.get(), 0, '默认关闭闲置自动归档')
+  assert.equal(defaults.trashRetentionDays.get(), 30, '回收站默认保留 30 天')
+  assert.equal(HostConfig.dict.autoArchiveIdleDays.meta.volatile, true)
+  assert.equal(HostConfig.dict.trashRetentionDays.meta.volatile, true)
+  const custom = resolveConfig({ Config: HostConfig }, { autoArchiveIdleDays: 15, trashRetentionDays: 7 })
+  assert.equal(custom.autoArchiveIdleDays.get(), 15)
+  assert.equal(custom.trashRetentionDays.get(), 7)
+  assert.throws(() => resolveConfig({ Config: HostConfig }, { autoArchiveIdleDays: -1 }))
+  assert.throws(() => resolveConfig({ Config: HostConfig }, { autoArchiveIdleDays: 1.5 }))
+  assert.throws(() => resolveConfig({ Config: HostConfig }, { trashRetentionDays: 99999 }))
+
+  let definition
+  new Function('window', await readFile(new URL('../lib/client.js', import.meta.url), 'utf8'))({
+    __ModuleLoader__: { load(value) { definition = value } },
+  })
+  const client = definition.factory((id) => {
+    if (id === 'react') return React
+    if (id === 'react/jsx-runtime') return { jsx: React.createElement, jsxs: React.createElement, Fragment: React.Fragment }
+    return new Proxy({}, { get: () => function Dummy() { return null } })
+  })
+  const { setupSidebarEntry, ArchiveBundleConfigCard } = client.__test
+
+  const mock = createMockConfigForm({
+    entryLocation: 'settings',
+    sidebarFavoriteStar: 'all',
+    hoverError: true,
+    autoArchiveIdleDays: 0,
+    trashRetentionDays: 30,
+  })
+  const ctx = {
+    locale: { bind: () => (key) => key },
+    get: (name) => name === 'configForms' ? mock.forms : undefined,
+    slots: { inject() {}, register() { return () => {} } },
+  }
+  const ctrl = setupSidebarEntry(ctx, { renderPanel: () => null, ns: 'dsh-archive-manager' })
+  assert.equal(ctrl.getAutoArchiveIdleDays(), 0)
+  assert.equal(ctrl.getTrashRetentionDays(), 30)
+  await ctrl.setAutoArchiveIdleDays(14)
+  await ctrl.setTrashRetentionDays(7)
+  assert.deepEqual(mock.form.setCalls.slice(-2), [
+    { field: 'autoArchiveIdleDays', value: 14 },
+    { field: 'trashRetentionDays', value: 7 },
+  ])
+  assert.equal(ctrl.getAutoArchiveIdleDays(), 14)
+  assert.equal(ctrl.getTrashRetentionDays(), 7)
+  await ctrl.setAutoArchiveIdleDays(-5)
+  assert.equal(ctrl.getAutoArchiveIdleDays(), 0, '非法天数回退默认关闭')
+  await ctrl.setTrashRetentionDays(99999)
+  assert.equal(ctrl.getTrashRetentionDays(), 30, '非法保留天数回退默认 30 天')
+  ctrl.destroy()
+
+  const refused = createMockConfigForm({
+    entryLocation: 'settings',
+    sidebarFavoriteStar: 'all',
+    autoArchiveIdleDays: 12,
+    trashRetentionDays: 9,
+  }, { onSet: async () => false })
+  const refusedCtrl = setupSidebarEntry({
+    locale: { bind: () => (key) => key },
+    get: (name) => name === 'configForms' ? refused.forms : undefined,
+    slots: { inject() {}, register() { return () => {} } },
+  }, { renderPanel: () => null, ns: 'dsh-archive-manager' })
+  await assert.rejects(() => refusedCtrl.setAutoArchiveIdleDays(5))
+  assert.equal(refusedCtrl.getAutoArchiveIdleDays(), 12, '宿主拒写后回滚原天数')
+  await assert.rejects(() => refusedCtrl.setTrashRetentionDays(3))
+  assert.equal(refusedCtrl.getTrashRetentionDays(), 9, '宿主拒写后回滚原保留天数')
+  refusedCtrl.destroy()
+
+  const changes = []
+  const card = ArchiveBundleConfigCard({
+    t: (key) => key,
+    location: 'both',
+    autoArchiveIdleDays: 15,
+    onAutoArchiveIdleDaysChange: (value) => changes.push(['auto', value]),
+    trashRetentionDays: 7,
+    onTrashRetentionDaysChange: (value) => changes.push(['retention', value]),
+  })
+  const rows = card.props.children
+  const autoRow = rows.find((row) => row.key === 'auto-archive-idle-days')
+  const retentionRow = rows.find((row) => row.key === 'trash-retention-days')
+  assert.ok(autoRow, '设置卡应渲染闲置自动归档一行')
+  assert.ok(retentionRow, '设置卡应渲染回收站保留天数一行')
+  const autoInput = autoRow.props.children[1]
+  const retentionInput = retentionRow.props.children[1]
+  assert.equal(autoInput.props.value, 15)
+  assert.equal(autoInput.props.min, 0)
+  assert.equal(autoInput.props.max, 36500)
+  assert.equal(autoInput.props['aria-label'], 'autoArchive.title')
+  assert.equal(retentionInput.props.value, 7)
+  assert.equal(retentionInput.props['aria-label'], 'trashRetention.title')
+  autoInput.props.onChange(20)
+  autoInput.props.onChange(null)
+  retentionInput.props.onChange(45)
+  retentionInput.props.onChange(null)
+  assert.deepEqual(changes, [['auto', 20], ['auto', 0], ['retention', 45], ['retention', 0]])
+})

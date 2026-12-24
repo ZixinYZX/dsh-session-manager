@@ -2,6 +2,9 @@ import type { Context } from "@deepseek-ai/cordis";
 import { bindArchiveManagerRemote, installArchiveWorkspace } from "./workspace.js";
 import { installSessionLifecycle } from "./session-lifecycle.js";
 import { sessionMenuStatusProjection, SessionManagerService } from "./legacy/session-manager.js";
+import { installAutoMaintenance } from "./idle-auto-archive.js";
+import type { MaintenanceTarget } from "./idle-auto-archive.js";
+import { normalizeAutoArchiveIdleDays, normalizeTrashRetentionDays } from "./plugin-settings.js";
 
 /**
  * 根宿主安装入口。官方 workspace 与 sessionProjectionCache 保持原样，
@@ -10,11 +13,31 @@ import { sessionMenuStatusProjection, SessionManagerService } from "./legacy/ses
  */
 const inject = ["workspaceRegistry", "sessionPersistence", "typert", "sessionProjections"];
 
-async function apply(ctx: Context) {
+/** 插件 Config 里的字段可能是 volatile 引用（带 get()），也可能是裸值（旧宿主 / 测试）。 */
+export interface HostInstallOptions {
+	config?: {
+		autoArchiveIdleDays?: unknown;
+		trashRetentionDays?: unknown;
+	};
+}
+
+function readSettingValue(value: unknown): unknown {
+	if (value !== null && typeof value === "object" && typeof (value as { get?: unknown }).get === "function") {
+		try {
+			return (value as { get(): unknown }).get();
+		} catch {
+			return void 0;
+		}
+	}
+	return value;
+}
+
+async function apply(ctx: Context, options?: HostInstallOptions) {
 	const registry = ctx.workspaceRegistry;
 	const uninstallWorkspace = installArchiveWorkspace(registry);
 	let unbindRemote = () => {};
 	let uninstallLifecycle = () => {};
+	let disposeMaintenance = () => {};
 
 	// Session status projection (last turn outcome) for the sidebar hover card, plus the
 	// `sessionManager` Remote service (project directory access / hostPlatform). Both are looked up through
@@ -40,17 +63,27 @@ async function apply(ctx: Context) {
 
 	const dispose = async () => {
 		try {
-			unbindRemote();
+			disposeMaintenance();
 		} finally {
 			try {
-				uninstallLifecycle();
+				unbindRemote();
 			} finally {
-				uninstallWorkspace();
+				try {
+					uninstallLifecycle();
+				} finally {
+					uninstallWorkspace();
+				}
 			}
 		}
 	};
 	try {
 		unbindRemote = bindArchiveManagerRemote(ctx);
+		// 周期维护：闲置自动归档与回收站过期清理。每轮实时读取配置，设置变更无需重启。
+		disposeMaintenance = installAutoMaintenance(registry as unknown as MaintenanceTarget, {
+			readAutoArchiveIdleDays: () => normalizeAutoArchiveIdleDays(readSettingValue(options?.config?.autoArchiveIdleDays)),
+			readTrashRetentionDays: () => normalizeTrashRetentionDays(readSettingValue(options?.config?.trashRetentionDays)),
+			logger: (ctx as unknown as { logger?: { info?(message: string): void; warn?(message: string): void } }).logger,
+		});
 	} catch (error) {
 		await dispose();
 		throw error;

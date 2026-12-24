@@ -23,6 +23,8 @@ const required = [
   "lib/cache-rebuild-client.js",
   "lib/deleted-workspace-contract.js",
   "lib/workspace-archive-contract.js",
+  "lib/trash-contract.js",
+  "lib/idle-auto-archive.js",
   "lib/session-move.js",
   "lib/session-lifecycle.js",
   "lib/legacy/session-manager.js",

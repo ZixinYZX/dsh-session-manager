@@ -67,6 +67,12 @@ export interface ArchiveProps {
   viewState?: { query?: string; project?: string; sortBy?: string }; close?(): void; t: Translate;
   searchSessionContent?: (input: {sessionIds: string[]; query: string}) => Promise<unknown>;
   searchArchivedContent?: (input: {sessionIds: string[]; query: string}) => Promise<unknown>;
+  /** 回收站（软删除）：列出、恢复、彻底删除。 */
+  trashEntries?: () => Promise<import("./trash-contract.js").TrashEntriesResult>;
+  restoreTrashedSessions?: (input: import("./trash-contract.js").RestoreTrashInput) => Promise<import("./trash-contract.js").RestoreTrashResult>;
+  purgeTrashedSessions?: (input: import("./trash-contract.js").PurgeTrashInput) => Promise<import("./trash-contract.js").PurgeTrashResult>;
+  /** 恢复会话后刷新宿主会话列表，使侧栏重新显示恢复的会话。 */
+  refreshSessionList?: () => Promise<unknown>;
   previewArchivedSession: (input: {sessionId: string; query: string}) => Promise<ArchivePreviewResult>;
   favoriteSessions(): Promise<{ favoriteSessionIds: string[] }>;
   setSessionFavorite(input: {sessionId: string; favorite: boolean}): Promise<{favoriteSessionIds: string[]}>;

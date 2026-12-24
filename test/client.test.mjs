@@ -2379,3 +2379,117 @@ test("archive-manager.workspace-archive: 归档空闲工作区立即生效并清
 			globalThis.cancelAnimationFrame = previous.cancelRaf;
 		}
 	});
+
+test("回收站页签：加载条目并支持单条恢复、彻底删除与清空回收站", async () => {
+	let effects = [];
+	const values = [];
+	let cursor = 0;
+	const hooks = {
+		...statics.react,
+		useSyncExternalStore: (_subscribe, snapshot) => snapshot(),
+		useState: (initial) => {
+			const index = cursor++;
+			if (!(index in values)) values[index] = typeof initial === "function" ? initial() : initial;
+			return [values[index], (value) => { values[index] = typeof value === "function" ? value(values[index]) : value; }];
+		},
+		useRef: (initial) => {
+			const index = cursor++;
+			return (values[index] ??= { current: initial });
+		},
+		useMemo: (fn) => fn(),
+		useEffect: (fn) => { effects.push(fn); },
+		useLayoutEffect: (fn) => { effects.push(fn); }
+	};
+	const client = factories.get("dsh-session-manager")(
+		(name) => name === "react" ? hooks : name === "@deepseek-ai/dsh-client-store" ? { defineStore } : statics[name]
+	);
+	const source = (value) => ({ getSnapshot: () => value, subscribe: () => () => {} });
+	const translate = (key, params = {}) => Object.entries(params).reduce((text, [name, value]) => text.replaceAll("{" + name + "}", String(value)), t.zh[key] ?? key);
+	const calls = { trash: 0, restore: [], purge: [], refresh: 0 };
+	const now = Date.now();
+	const trashResult = { entries: [
+		{ sessionId: "root", deletedAt: now, title: "被删会话", cwd: "/project", archived: false, pinned: false, favorite: false, sizeBytes: 2048, missing: false },
+		{ sessionId: "child", deletedAt: now - 1, parentSessionId: "root", archived: false, pinned: false, favorite: false, sizeBytes: 128, missing: false },
+		{ sessionId: "other", deletedAt: now - 2, title: "另一个会话", cwd: "/other", archived: true, pinned: false, favorite: true, sizeBytes: 0, missing: true }
+	] };
+	const props = {
+		sessionStore: source({ byId: {} }),
+		workspaceStore: source({ items: [], archivedSessionIds: [] }),
+		archivedSessionMetadata: async () => ({ items: [] }),
+		favoriteSessions: async () => ({ favoriteSessionIds: [] }),
+		openConversation: () => {},
+		t: translate,
+		trashEntries: async () => { calls.trash += 1; return trashResult; },
+		restoreTrashedSessions: async (input) => { calls.restore.push(input); return { restoredSessionIds: input.sessionIds, skippedSessionIds: [], failures: [] }; },
+		purgeTrashedSessions: async (input) => { calls.purge.push(input); return { purgedSessionIds: input.all ? ["root", "child", "other"] : input.sessionIds, failures: [] }; },
+		refreshSessionList: async () => { calls.refresh += 1; return null; }
+	};
+	const nodes = (node) => Array.isArray(node) ? node.flatMap(nodes) : node?.props ? [node, ...nodes(node.props.children), ...nodes(node.props.footer)] : [];
+	const render = () => {
+		cursor = 0;
+		effects = [];
+		const tree = client.__test.ArchivedSessionsSection(props);
+		const pending = effects;
+		effects = [];
+		for (const fn of pending) fn();
+		return tree;
+	};
+	const tick = () => new Promise((resolve) => setTimeout(resolve, 0));
+	let tree = render();
+	await tick();
+	tree = render();
+	const tabs = nodes(tree).find((node) => node.props?.items?.some?.((item) => item.value === "trash"));
+	assert.ok(tabs, "应提供回收站页签");
+	tabs.props.onChange("trash");
+	tree = render();
+	await tick();
+	await tick();
+	tree = render();
+	assert.ok(calls.trash >= 1, "切换到回收站页签时读取回收站条目");
+	const rows = nodes(tree).filter((node) => node.props?.["data-dsham-trash-session"]);
+	assert.deepEqual(rows.map((row) => row.props["data-dsham-trash-session"]), ["root", "other"], "子代理条目跟随父会话展示，不单独成行");
+	const allNodes = nodes(tree);
+	const rootRow = rows.find((row) => row.props["data-dsham-trash-session"] === "root");
+	const rootNodes = nodes(rootRow);
+	const restoreButton = rootNodes.find((node) => node.props?.children === t.zh["trash.restore"] && typeof node.props.onClick === "function");
+	assert.ok(restoreButton, "回收站条目应提供恢复按钮");
+	restoreButton.props.onClick();
+	await tick();
+	await tick();
+	tree = render();
+	await tick();
+	assert.deepEqual(calls.restore[0], { sessionIds: ["root"] });
+	assert.ok(calls.refresh >= 1, "恢复后刷新会话列表");
+
+	const purgeButton = nodes(rows.find((row) => row.props["data-dsham-trash-session"] === "other"))
+		.find((node) => node.props?.children === t.zh["trash.purge"] && typeof node.props.onClick === "function");
+	assert.ok(purgeButton, "回收站条目应提供彻底删除按钮");
+	purgeButton.props.onClick();
+	tree = render();
+	const purgeDialog = nodes(tree).find((node) => node.props?.open === true && node.props?.title === t.zh["trash.purgeConfirmTitle"]);
+	assert.ok(purgeDialog, "彻底删除应弹出确认框");
+	const purgeConfirm = nodes(purgeDialog).find((node) => node.props?.children === t.zh["trash.purgeConfirmAction"] && typeof node.props.onClick === "function");
+	assert.ok(purgeConfirm);
+	purgeConfirm.props.onClick();
+	await tick();
+	await tick();
+	tree = render();
+	await tick();
+	assert.deepEqual(calls.purge[0], { sessionIds: ["other"] });
+
+	const emptyButton = allNodes.find((node) => node.props?.children === t.zh["trash.purgeAll"] && typeof node.props.onClick === "function");
+	assert.ok(emptyButton, "回收站页签应提供清空回收站按钮（需重新获取当前树）");
+	const currentEmptyButton = nodes(tree).find((node) => node.props?.children === t.zh["trash.purgeAll"] && typeof node.props.onClick === "function");
+	assert.ok(currentEmptyButton, "清空回收站按钮存在");
+	currentEmptyButton.props.onClick();
+	tree = render();
+	const emptyDialog = nodes(tree).find((node) => node.props?.open === true && node.props?.title === t.zh["trash.purgeConfirmAllTitle"]);
+	assert.ok(emptyDialog, "清空回收站应弹出确认框");
+	const emptyConfirm = nodes(emptyDialog).find((node) => node.props?.children === t.zh["trash.purgeConfirmAction"] && typeof node.props.onClick === "function");
+	emptyConfirm.props.onClick();
+	await tick();
+	await tick();
+	render();
+	await tick();
+	assert.deepEqual(calls.purge.at(-1), { all: true });
+});

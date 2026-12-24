@@ -1,5 +1,22 @@
 # Changelog
 
+## [1.1.0] - 2026-12-24
+
+### Features
+
+- **Trash (soft delete)**: deleting a session (single or batch archive delete) no longer destroys the log immediately; the session directory or artifact is moved into `session-manager-trash` next to the persistence storage root, and the `archive_manager_trash` storage domain records the original path, header and pre-delete workspace, archive, pin and favorite state.
+  - **Trash tab**: a new 「回收站」 tab in the settings page lists deleted sessions (subagent count, deleted time, size and missing-file hints) with per-row Restore / Delete forever and Empty Trash (with confirmation).
+  - **Restore semantics**: moves files back to their original paths, re-indexes headers and restores workspace accounting, archive/pin marks and favorites; restoring or purging a parent session cascades to its subagent entries; original-path conflicts or missing files are reported while keeping the entry.
+  - **Expiry cleanup**: new `trashRetentionDays` setting (default 30 days, 0 keeps forever) purges expired entries on the Host's periodic maintenance; if writing the trash record fails, moved files are rolled back and original state is preserved.
+- **Idle auto-archive**: new `autoArchiveIdleDays` setting (default 0 = off) lets the Host periodically archive ordinary sessions idle longer than the configured days; favorites, pinned, archived, subagent / side / rewind and still-retained sessions are skipped, favorites read failures skip the whole round, and config is read live every round without restart.
+- **Delete confirmation copy**: now describes moving sessions to Trash and restoring from Settings → Archived sessions → Trash.
+- **Remote endpoints**: added `trashEntries`, `restoreTrashedSessions`, `purgeTrashedSessions` workspaceRegistry remote methods with TYPert descriptors.
+- **Localization**: new Trash and settings strings in all 8 built-in languages.
+
+### Fixes
+
+- Project / feedback links on the settings page and `package.json` repository fields now point to `ZixinYZX/dsh-session-manager`.
+
 ## [1.0.0] - 2026-12-23
 
 ### Merge & rename

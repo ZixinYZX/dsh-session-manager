@@ -12,11 +12,14 @@ import z from "@deepseek-ai/schemastery";
  * 早期版本自建的 `/open-in-explorer` HTTP 路由已移除：在文件管理器中显示统一走内核的 `remote.desktopFiles`。
  */
 import {
+	DEFAULT_AUTO_ARCHIVE_IDLE_DAYS,
 	DEFAULT_ENTRY_LOCATION,
 	DEFAULT_FAVORITE_STAR_MODE,
 	DEFAULT_HOVER_ERROR,
+	DEFAULT_TRASH_RETENTION_DAYS,
 	ENTRY_LOCATIONS,
 	FAVORITE_STAR_MODES,
+	MAX_IDLE_OR_RETENTION_DAYS,
 	type EntryLocation,
 	type FavoriteStarMode,
 } from "./plugin-settings.js";
@@ -29,17 +32,23 @@ export interface PluginConfig {
 	sidebarFavoriteStar: Volatile<FavoriteStarMode>;
 	/** 会话行悬浮卡是否显示上次报错 */
 	hoverError: Volatile<boolean>;
+	/** 闲置自动归档天数（0 表示关闭） */
+	autoArchiveIdleDays: Volatile<number>;
+	/** 回收站保留天数（0 表示永久保留） */
+	trashRetentionDays: Volatile<number>;
 }
 
 const Config = z.object({
 	entryLocation: z.union([...ENTRY_LOCATIONS]).default(DEFAULT_ENTRY_LOCATION).volatile(),
 	sidebarFavoriteStar: z.union([...FAVORITE_STAR_MODES]).default(DEFAULT_FAVORITE_STAR_MODE).volatile(),
 	hoverError: z.boolean().default(DEFAULT_HOVER_ERROR).volatile(),
+	autoArchiveIdleDays: z.number().min(0).max(MAX_IDLE_OR_RETENTION_DAYS).step(1).default(DEFAULT_AUTO_ARCHIVE_IDLE_DAYS).volatile(),
+	trashRetentionDays: z.number().min(0).max(MAX_IDLE_OR_RETENTION_DAYS).step(1).default(DEFAULT_TRASH_RETENTION_DAYS).volatile(),
 });
 
 const inject = [...hostInject];
 
-async function apply(ctx: Context, _config?: PluginConfig) {
+async function apply(ctx: Context, config?: PluginConfig) {
 	// 自有插件详情页设置卡负责编辑，通知宿主不额外自动生成配置页面；settings 缺失时静默跳过。
 	let disposeSettingsPolicy: (() => void) | undefined;
 	if (typeof ctx.inject === "function") {
@@ -53,7 +62,7 @@ async function apply(ctx: Context, _config?: PluginConfig) {
 
 	let disposeHost: () => void | Promise<void>;
 	try {
-		disposeHost = await installHost(ctx);
+		disposeHost = await installHost(ctx, { config });
 	} catch (error) {
 		disposeSettingsPolicy?.();
 		throw error;

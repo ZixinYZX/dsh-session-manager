@@ -15,6 +15,7 @@ import {
 	renameSync,
 	rmSync,
 	symlinkSync,
+	utimesSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
@@ -27,6 +28,7 @@ import { remoteMethods } from "@deepseek-ai/dsh-typert-protocol";
 import { DomainFacility } from "@deepseek-ai/dsh-storage-domain";
 import { sessionDir } from "@deepseek-ai/dsh-spill-local";
 import { ArchiveWorkspaceRegistry } from "../lib/workspace.js";
+import { collectIdleArchiveCandidates, installAutoMaintenance, runIdleAutoArchiveOnce } from "../lib/idle-auto-archive.js";
 
 const SID = (n) =>
 	`session-${String(n).padStart(5, "0")}-0000-0000-0000-000000000000`;
@@ -228,13 +230,16 @@ function buildRoot({
 	};
 	const favoriteDomain = new FakeDomain({}, { favoriteSessionIds: [] });
 	const workspaceArchiveDomain = new FakeDomain({}, { archivedWorkspaces: [] });
+	const trashDomain = new FakeDomain({}, { entries: [] });
 	ctx.provide("storageDomain", {
 		open: async (spec) =>
 			spec.name === "archive_manager_favorites"
 				? favoriteDomain
 				: spec.name === "archive_manager_workspaces"
 					? workspaceArchiveDomain
-					: domain,
+					: spec.name === "archive_manager_trash"
+						? trashDomain
+						: domain,
 	});
 	ctx.provide("sessionPersistence", persistence);
 	ctx.provide("sessionProjectionCache", projCache);
@@ -252,6 +257,7 @@ function buildRoot({
 		sessions,
 		located,
 		favoriteDomain,
+		trashDomain,
 	};
 }
 
@@ -1318,20 +1324,17 @@ test("deleteSession does not follow links inside an owned JSONL directory", asyn
 	assert.equal(existsSync(retained), true);
 });
 
-test("deleteArchivedSessions retries a partially removed official JSONL directory", async () => {
+test("deleteArchivedSessions retries a partially moved official JSONL directory", async () => {
 	const env = buildRoot({ headers: [header(s1)], archived: [s1] });
 	const directory = installJsonlLayout(env, s1);
 	const retained = join(directory, "attachment.txt");
 	writeFileSync(retained, "retry me");
 	const registry = await mountWorkspaceRegistry(env);
 	const fsPromises = require("node:fs/promises");
-	const originalRm = fsPromises.rm;
-	fsPromises.rm = async (path, options) => {
-		if (path === directory) {
-			await originalRm(env.located.get(s1), { force: true });
-			throw new Error("directory cleanup failed");
-		}
-		return originalRm(path, options);
+	const originalRename = fsPromises.rename;
+	fsPromises.rename = async (source, destination) => {
+		if (source === directory) throw new Error("directory move failed");
+		return originalRename(source, destination);
 	};
 	syncBuiltinESMExports();
 	try {
@@ -1349,18 +1352,20 @@ test("deleteArchivedSessions retries a partially removed official JSONL director
 			failed.failures[0].message,
 			/remains before bookkeeping cleanup/,
 		);
-		assert.equal(existsSync(env.located.get(s1)), false);
+		assert.equal(existsSync(env.located.get(s1)), true);
 		assert.equal(existsSync(retained), true);
 		assert.deepEqual(env.global.archivedSessionIds, [s1]);
 		assert.equal(await registry.sessionKnown(s1), true);
+		assert.deepEqual(env.trashDomain.global.get().entries, [], "移动失败不得写入回收站记录");
 	} finally {
-		fsPromises.rm = originalRm;
+		fsPromises.rename = originalRename;
 		syncBuiltinESMExports();
 	}
 	const retried = await registry.deleteArchivedSessions({ scope: "all" });
 	assert.deepEqual(retried.deletedSessionIds, [s1]);
 	assert.equal(existsSync(directory), false);
 	assert.deepEqual(env.global.archivedSessionIds, []);
+	assert.equal(env.trashDomain.global.get().entries.length, 1, "重试成功后写入回收站记录");
 });
 
 test("deleteSession retries bookkeeping after the official JSONL directory is gone", async () => {
@@ -1642,11 +1647,11 @@ test("deleteSession retains the transcript after a physical failure and succeeds
 		archived: [s2],
 	});
 	const fsPromises = require("node:fs/promises");
-	const originalRm = fsPromises.rm;
+	const originalRename = fsPromises.rename;
 	const registry = await mountWorkspaceRegistry(env);
 	// 进程级补丁：本文件测试按顺序执行，且 finally 会在退出前恢复内置绑定。
-	fsPromises.rm = async () => {
-		throw new Error("rm failed");
+	fsPromises.rename = async () => {
+		throw new Error("rename failed");
 	};
 	syncBuiltinESMExports();
 	try {
@@ -1661,7 +1666,7 @@ test("deleteSession retains the transcript after a physical failure and succeeds
 					error.message.includes(`"${env.located.get(s2)}"`),
 					"report the actual artifact target",
 				);
-				assert.equal(error.cause.message, "rm failed");
+				assert.equal(error.cause.message, "rename failed");
 				return true;
 			},
 		);
@@ -1685,8 +1690,9 @@ test("deleteSession retains the transcript after a physical failure and succeeds
 			true,
 			"failed physical delete must keep the header index for retry",
 		);
+		assert.deepEqual(env.trashDomain.global.get().entries, [], "搬移失败不得写入回收站记录");
 	} finally {
-		fsPromises.rm = originalRm;
+		fsPromises.rename = originalRename;
 		syncBuiltinESMExports();
 	}
 	await registry.deleteSession(s2);
@@ -1696,6 +1702,7 @@ test("deleteSession retains the transcript after a physical failure and succeeds
 		"retry removes the retained transcript",
 	);
 	assert.equal(registry.headers.has(s2), false, "成功重试后移除当前内存索引");
+	assert.equal(env.trashDomain.global.get().entries.length, 1, "重试成功后写入回收站记录");
 });
 
 test("deleteArchivedSessions keeps a physical failure in its retryable target", async () => {
@@ -1705,10 +1712,10 @@ test("deleteArchivedSessions keeps a physical failure in its retryable target", 
 		archived: [s2],
 	});
 	const fsPromises = require("node:fs/promises");
-	const originalRm = fsPromises.rm;
+	const originalRename = fsPromises.rename;
 	const registry = await mountWorkspaceRegistry(env);
-	fsPromises.rm = async () => {
-		throw new Error("rm failed");
+	fsPromises.rename = async () => {
+		throw new Error("rename failed");
 	};
 	syncBuiltinESMExports();
 	try {
@@ -1721,7 +1728,7 @@ test("deleteArchivedSessions keeps a physical failure in its retryable target", 
 		assert.deepEqual(env.global.archivedSessionIds, [s2]);
 		assert.deepEqual(env.table.get(A).sessionIds, [s1, s2]);
 	} finally {
-		fsPromises.rm = originalRm;
+		fsPromises.rename = originalRename;
 		syncBuiltinESMExports();
 	}
 	const retried = await registry.deleteArchivedSessions({
@@ -2833,3 +2840,242 @@ test("diagnoseReattachableWorkspaces 与 restoreWorkspaceHistory 支持新建恢
 	assert.deepEqual(resPartial.skippedSessionIds, [sFailHidden]);
 	assert.deepEqual(resPartial.failedSessionIds, [sFailVis2]);
 });
+
+// #region 回收站（软删除）与闲置自动归档
+test("deleteSession 软删除：工件移入回收站并记录原工作区、收藏与大小", async () => {
+	const env = buildRoot({
+		headers: [header(s1, cwdA)],
+		workspaces: { [A]: workspace("D:\\proj-a", [s1]) },
+	});
+	const registry = await mountWorkspaceRegistry(env);
+	await registry.setSessionFavorite({ sessionId: s1, favorite: true });
+	await registry.deleteSession(s1);
+	assert.equal(existsSync(env.located.get(s1)), false, "原位置工件被移走");
+	assert.deepEqual(env.table.get(A).sessionIds, [], "工作区记账清空");
+	assert.deepEqual(env.favoriteDomain.global.get().favoriteSessionIds, [], "收藏同步移除");
+	const listed = await registry.trashEntries();
+	assert.equal(listed.entries.length, 1);
+	const entry = listed.entries[0];
+	assert.equal(entry.sessionId, s1);
+	assert.equal(entry.cwd, env.persistence.headers[0].cwd);
+	assert.equal(entry.workspaceId, A);
+	assert.equal(entry.archived, false);
+	assert.equal(entry.pinned, false);
+	assert.equal(entry.favorite, true);
+	assert.equal(entry.missing, false);
+	assert.ok(entry.sizeBytes > 0);
+	const stored = env.trashDomain.global.get().entries[0].storedPath;
+	assert.equal(existsSync(stored), true, "回收站目录中保留文件");
+	assert.ok(stored.includes("session-manager-trash"));
+});
+
+test("restoreTrashedSessions 恢复工件、工作区记账、归档/置顶与收藏状态", async () => {
+	const env = buildRoot({
+		headers: [header(s1, cwdA), header(s2, cwdA)],
+		workspaces: { [A]: workspace("D:\\proj-a", [s1, s2]) },
+		archived: [s2],
+	});
+	const registry = await mountWorkspaceRegistry(env);
+	await registry.setSessionFavorite({ sessionId: s1, favorite: true });
+	await registry.pinSession(s1);
+	await registry.setSessionFavorite({ sessionId: s2, favorite: true });
+	await registry.deleteSession(s1);
+	await registry.deleteSession(s2);
+	assert.equal((await registry.trashEntries()).entries.length, 2);
+	const result = await registry.restoreTrashedSessions({ sessionIds: [s1, s2] });
+	assert.deepEqual(result.failures, []);
+	assert.deepEqual([...result.restoredSessionIds].sort(), [s1, s2].sort());
+	assert.equal(existsSync(env.located.get(s1)), true, "文件搬回原位");
+	assert.equal(existsSync(env.located.get(s2)), true);
+	assert.equal(registry.headers.has(s1), true);
+	assert.equal(registry.headers.has(s2), true);
+	assert.deepEqual([...env.table.get(A).sessionIds].sort(), [s1, s2].sort(), "工作区记账恢复");
+	assert.deepEqual(env.global.archivedSessionIds, [s2], "归档状态恢复");
+	assert.deepEqual(env.global.pinnedSessionIds, [s1], "置顶状态恢复");
+	assert.deepEqual([...env.favoriteDomain.global.get().favoriteSessionIds].sort(), [s1, s2].sort(), "收藏恢复");
+	assert.deepEqual((await registry.trashEntries()).entries, [], "回收站条目清空");
+	const stored = env.trashDomain.global.get().entries.length;
+	assert.equal(stored, 0);
+});
+
+test("子代理级联：随父会话进回收站，恢复与彻底删除都随父会话联动", async () => {
+	const child = SID(201);
+	const env = buildRoot({
+		headers: [
+			header(s1, cwdA),
+			header(child, cwdA, { origin: "subagent", parentSession: s1 }),
+		],
+		workspaces: { [A]: workspace("D:\\proj-a", [s1, child]) },
+	});
+	const registry = await mountWorkspaceRegistry(env);
+	await registry.deleteSession(s1);
+	const listed = (await registry.trashEntries()).entries;
+	assert.equal(listed.length, 2, "父会话与子代理都进入回收站");
+	const childEntry = listed.find((item) => item.sessionId === child);
+	assert.equal(childEntry.parentSessionId, s1);
+	assert.equal(existsSync(env.located.get(child)), false);
+	const restored = await registry.restoreTrashedSessions({ sessionIds: [s1] });
+	assert.deepEqual(restored.failures, []);
+	assert.deepEqual([...restored.restoredSessionIds].sort(), [s1, child].sort());
+	assert.equal(existsSync(env.located.get(child)), true);
+	assert.equal((await registry.trashEntries()).entries.length, 0);
+
+	await registry.deleteSession(s1);
+	const purged = await registry.purgeTrashedSessions({ sessionIds: [s1] });
+	assert.deepEqual(purged.failures, []);
+	assert.deepEqual([...purged.purgedSessionIds].sort(), [s1, child].sort());
+	assert.deepEqual((await registry.trashEntries()).entries, []);
+});
+
+test("purgeTrashedSessions 支持单项与清空回收站，并清理回收站内文件", async () => {
+	const env = buildRoot({
+		headers: [header(s1, cwdA), header(s2, cwdA)],
+	});
+	const registry = await mountWorkspaceRegistry(env);
+	await registry.deleteSession(s1);
+	await registry.deleteSession(s2);
+	const stored = env.trashDomain.global.get().entries.map((entry) => entry.storedPath);
+	const one = await registry.purgeTrashedSessions({ sessionIds: [s1] });
+	assert.deepEqual(one.purgedSessionIds, [s1]);
+	const left = (await registry.trashEntries()).entries;
+	assert.deepEqual(left.map((entry) => entry.sessionId), [s2]);
+	const all = await registry.purgeTrashedSessions({ all: true });
+	assert.deepEqual(all.purgedSessionIds, [s2]);
+	assert.deepEqual((await registry.trashEntries()).entries, []);
+	for (const path of stored) assert.equal(existsSync(path), false, "彻底删除后回收站内文件被移除");
+});
+
+test("sweepExpiredTrash 只清理超过保留天数的回收站条目", async () => {
+	const env = buildRoot({ headers: [header(s1, cwdA), header(s2, cwdA)] });
+	const registry = await mountWorkspaceRegistry(env);
+	await registry.deleteSession(s1);
+	await registry.deleteSession(s2);
+	const now = Date.now();
+	const entriesBefore = env.trashDomain.global.get().entries;
+	const oldId = entriesBefore[0].sessionId;
+	const recentId = entriesBefore[1].sessionId;
+	entriesBefore[0].deletedAt = now - 40 * 86400000;
+	entriesBefore[1].deletedAt = now - 5 * 86400000;
+	const purged = await registry.sweepExpiredTrash(30, now);
+	assert.deepEqual(purged, [oldId]);
+	const remaining = (await registry.trashEntries()).entries;
+	assert.deepEqual(remaining.map((entry) => entry.sessionId), [recentId]);
+	assert.deepEqual(await registry.sweepExpiredTrash(0, now), [], "0 表示永久保留");
+});
+
+test("回收站记录写入失败时回滚文件，批量删除不丢记账也不误报成功", async () => {
+	const env = buildRoot({
+		headers: [header(s1, cwdA), header(s2, cwdA)],
+		workspaces: { [A]: workspace("D:\\proj-a", [s1, s2]) },
+		archived: [s1, s2],
+	});
+	const registry = await mountWorkspaceRegistry(env);
+	env.trashDomain.globalSetError = new Error("trash write failed");
+	await assert.rejects(() => registry.deleteSession(s1), /trash write failed/);
+	assert.equal(existsSync(env.located.get(s1)), true, "单条删除回滚：文件回到原位");
+	assert.equal(await registry.sessionKnown(s1), true);
+	const batch = await registry.deleteArchivedSessions({ scope: "all" });
+	assert.deepEqual(batch.deletedSessionIds, []);
+	assert.deepEqual(batch.skippedSessionIds, []);
+	assert.equal(batch.failures.length, 2);
+	assert.deepEqual(batch.failures.map((failure) => failure.sessionId).sort(), [s1, s2].sort());
+	assert.match(batch.failures[0].message, /trash write failed/);
+	assert.equal(existsSync(env.located.get(s1)), true, "批量删除回滚：文件回到原位");
+	assert.equal(existsSync(env.located.get(s2)), true);
+	assert.deepEqual(env.global.archivedSessionIds, [s1, s2], "批量回滚不动归档标记");
+	assert.deepEqual(env.table.get(A).sessionIds, [s1, s2], "批量回滚不动工作区记账");
+	env.trashDomain.globalSetError = null;
+	const retry = await registry.deleteArchivedSessions({ scope: "all" });
+	assert.deepEqual(retry.failures, []);
+	assert.equal(retry.deletedSessionIds.length, 2);
+	assert.equal((await registry.trashEntries()).entries.length, 2);
+});
+
+test("restoreTrashedSessions 遇到原位置冲突或文件缺失时如实报告失败", async () => {
+	const env = buildRoot({ headers: [header(s1, cwdA), header(s2, cwdA)] });
+	const registry = await mountWorkspaceRegistry(env);
+	await registry.deleteSession(s1);
+	await registry.deleteSession(s2);
+	const stored = env.trashDomain.global.get().entries.find((entry) => entry.sessionId === s2).storedPath;
+	rmSync(stored, { force: true });
+	writeFileSync(env.located.get(s1), "occupied");
+	const result = await registry.restoreTrashedSessions({ sessionIds: [s1, s2] });
+	assert.deepEqual(result.restoredSessionIds, []);
+	assert.deepEqual(result.skippedSessionIds, []);
+	assert.equal(result.failures.length, 2);
+	const conflict = result.failures.find((failure) => failure.sessionId === s1);
+	assert.match(conflict.message, /原位置已存在/);
+	const missing = result.failures.find((failure) => failure.sessionId === s2);
+	assert.match(missing.message, /已丢失/);
+	const listed = (await registry.trashEntries()).entries;
+	assert.equal(listed.length, 2, "失败条目保留在回收站中便于手动处理");
+	assert.equal(listed.find((entry) => entry.sessionId === s2).missing, true);
+});
+
+test("runIdleAutoArchiveOnce 只归档超过闲置天数的普通会话，跳过收藏/置顶/归档/子代理/驻留会话", async () => {
+	const old = SID(301), recent = SID(302), fav = SID(303), pinned = SID(304), archivedOne = SID(305), child = SID(306), liveId = SID(307);
+	const now = Date.now();
+	const oldDate = new Date(now - 60 * 86400000);
+	const env = buildRoot({
+		headers: [
+			header(old, cwdA),
+			header(recent, cwdA, { createdAt: now - 2 * 86400000 }),
+			header(fav, cwdA),
+			header(pinned, cwdA),
+			header(archivedOne, cwdA),
+			header(child, cwdA, { origin: "subagent", parentSession: old }),
+			header(liveId, cwdA),
+		],
+		live: [{ id: liveId, header: header(liveId, cwdA) }],
+	});
+	const registry = await mountWorkspaceRegistry(env);
+	for (const id of [old, fav, pinned, archivedOne, child, liveId]) {
+		utimesSync(env.located.get(id), oldDate, oldDate);
+	}
+	await registry.setSessionFavorite({ sessionId: fav, favorite: true });
+	await registry.pinSession(pinned);
+	await registry.archiveSession(archivedOne);
+	assert.deepEqual(await collectIdleArchiveCandidates(registry, { days: 0, now }), [], "0 表示关闭");
+	const result = await runIdleAutoArchiveOnce(registry, { days: 30, now });
+	assert.deepEqual(result.failures, []);
+	assert.deepEqual(result.archivedSessionIds, [old]);
+	assert.ok(env.global.archivedSessionIds.includes(old));
+	for (const id of [recent, fav, pinned, child, liveId]) {
+		assert.equal(env.global.archivedSessionIds.includes(id), false, `${id} 不应被自动归档`);
+	}
+	assert.equal(result.archivedSessionIds.includes(archivedOne), false, "已归档会话不重复归档");
+});
+
+test("installAutoMaintenance 周期执行过期回收站清理，dispose 后停止", async () => {
+	const swept = [];
+	const target = {
+		ctx: { get: () => undefined },
+		requireState: () => ({ archivedSessionIds: [], pinnedSessionIds: [] }),
+		favoriteDomain: async () => ({ global: { get: () => ({ favoriteSessionIds: [] }) } }),
+		listStoredHeaders: async () => [],
+		archiveSession: async () => {},
+		sweepExpiredTrash: async (days) => { swept.push(days); return []; },
+	};
+	let retention = 30;
+	const dispose = installAutoMaintenance(target, {
+		readAutoArchiveIdleDays: () => 0,
+		readTrashRetentionDays: () => retention,
+		initialDelayMs: 5,
+		intervalMs: 10,
+		logger: { warn() {} },
+	});
+	try {
+		await new Promise((resolve) => setTimeout(resolve, 80));
+		retention = 7;
+		await new Promise((resolve) => setTimeout(resolve, 40));
+	} finally {
+		dispose();
+	}
+	assert.ok(swept.length >= 2, "周期任务应多次运行");
+	assert.equal(swept[0], 30);
+	assert.ok(swept.includes(7), "每轮实时读取最新配置");
+	const snapshot = swept.length;
+	await new Promise((resolve) => setTimeout(resolve, 30));
+	assert.equal(swept.length, snapshot, "dispose 后不再触发");
+});
+// #endregion

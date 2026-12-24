@@ -4,6 +4,7 @@ import type { ConfigForms } from "@deepseek-ai/dsh-client-ui-settings/client";
 import type { ArchiveProps, ClientList, ClientWorkspace, Observable, SearchPage, WorkspaceSnapshot, DeletedWorkspaceDiagnosis, CleanDeletedWorkspacesTarget, CleanDeletedWorkspacesResult, ArchivedWorkspacesState, ReattachableWorkspacesDiagnosis, RestoreWorkspaceHistoryResult } from "./client-types.js";
 import type { ArchiveState } from "./contracts.js";
 import type { NavigationSource, SessionNavigationSource } from "./archive-experience.js";
+import type { PurgeTrashInput, PurgeTrashResult, RestoreTrashInput, RestoreTrashResult, TrashEntriesResult } from "./trash-contract.js";
 
 /** 跨版本远程结果保持宿主原有的成功/失败判别字段。 */
 export type RemoteResult<T> = { ok: true; value: T } | { ok: false; error: { code?: string; message: string } };
@@ -14,6 +15,9 @@ export type RegistryCalls = {
   archivedWorkspaces(): Promise<ArchivedWorkspacesState>;
   archiveWorkspace(input: { workspaceId: string }): Promise<ArchivedWorkspacesState>;
   unarchiveWorkspace(input: { workspaceId: string }): Promise<ArchivedWorkspacesState>;
+  trashEntries(): Promise<TrashEntriesResult>;
+  restoreTrashedSessions(input: RestoreTrashInput): Promise<RestoreTrashResult>;
+  purgeTrashedSessions(input: PurgeTrashInput): Promise<PurgeTrashResult>;
 };
 export type Registry = { [K in keyof RegistryCalls]: (...args: Parameters<RegistryCalls[K]>) => Promise<RemoteResult<Awaited<ReturnType<RegistryCalls[K]>>>> } & {
   unarchiveSession(id: string): Promise<RemoteResult<ArchiveState>>;

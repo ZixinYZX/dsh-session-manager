@@ -1293,7 +1293,8 @@ test("ArchivedSessionsSection: 工作区页签支持筛选恢复已归档工作�
 
     const tabs = nodes(tree).find(node => node.props?.items?.some?.(item => item.value === "workspaces"));
     assert.ok(tabs, "SegmentedTabs 必须包含 workspaces 页签");
-    assert.equal(tabs.props.items.length, 3);
+    assert.equal(tabs.props.items.length, 4);
+    assert.ok(tabs.props.items.some(item => item.value === "trash"), "SegmentedTabs 必须包含 trash 回收站页签");
     tabs.props.onChange("workspaces");
     render();
     await tick();

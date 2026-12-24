@@ -10,7 +10,14 @@ export const ARCHIVE_MANAGER_SETTINGS_NAMESPACE = "ui-workspace-session-manager"
 export const ENTRY_LOCATION_FIELD = "entryLocation";
 export const SIDEBAR_FAVORITE_STAR_FIELD = "sidebarFavoriteStar";
 export const HOVER_ERROR_FIELD = "hoverError";
+export const AUTO_ARCHIVE_IDLE_DAYS_FIELD = "autoArchiveIdleDays";
+export const TRASH_RETENTION_DAYS_FIELD = "trashRetentionDays";
 export const DEFAULT_HOVER_ERROR = true;
+/** 闲置自动归档天数；0 表示关闭。 */
+export const DEFAULT_AUTO_ARCHIVE_IDLE_DAYS = 0;
+/** 回收站保留天数；0 表示永久保留不自动清理。 */
+export const DEFAULT_TRASH_RETENTION_DAYS = 30;
+export const MAX_IDLE_OR_RETENTION_DAYS = 36500;
 
 export const ENTRY_LOCATIONS = ["both", "sidebar", "settings"] as const;
 export type EntryLocation = (typeof ENTRY_LOCATIONS)[number];
@@ -35,6 +42,24 @@ export function normalizeHoverError(value: unknown): boolean {
 export function normalizeEntryLocation(value: unknown): EntryLocation {
   if (value === "both" || value === "sidebar" || value === "settings") return value;
   return DEFAULT_ENTRY_LOCATION;
+}
+
+/** 归一化闲置自动归档天数，仅 0～36500 的整数生效，其余回退默认关闭。 */
+export function normalizeAutoArchiveIdleDays(value: unknown): number {
+  const numeric = typeof value === "string" && value.trim() !== "" ? Number(value) : value;
+  if (typeof numeric !== "number" || !Number.isInteger(numeric) || numeric < 0 || numeric > MAX_IDLE_OR_RETENTION_DAYS) {
+    return DEFAULT_AUTO_ARCHIVE_IDLE_DAYS;
+  }
+  return numeric;
+}
+
+/** 归一化回收站保留天数，仅 0～36500 的整数生效，其余回退默认 30 天。 */
+export function normalizeTrashRetentionDays(value: unknown): number {
+  const numeric = typeof value === "string" && value.trim() !== "" ? Number(value) : value;
+  if (typeof numeric !== "number" || !Number.isInteger(numeric) || numeric < 0 || numeric > MAX_IDLE_OR_RETENTION_DAYS) {
+    return DEFAULT_TRASH_RETENTION_DAYS;
+  }
+  return numeric;
 }
 
 /** 归一化侧栏收藏星标模式，兼容历史布尔值。 */

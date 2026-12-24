@@ -13,6 +13,8 @@ import { deletedWorkspaceInvocations } from "./deleted-workspace-contract.js";
 import type { DeletedWorkspaceDiagnosis, DeletedWorkspaceResidual } from "./deleted-workspace-contract.js";
 import { workspaceArchiveInvocations } from "./workspace-archive-contract.js";
 import type { ArchivedWorkspacesState, ReattachableWorkspaceGroup, ReattachableWorkspacesDiagnosis, RestoreWorkspaceHistoryResult } from "./workspace-archive-contract.js";
+import { trashInvocations } from "./trash-contract.js";
+import type { TrashEntryView, PurgeTrashInput, RestoreTrashInput } from "./trash-contract.js";
 import { createArchivedWorkspaceStore, partitionWorkspaceRowVisibility, shouldHideGroupSection, collectWorkspaceActiveSessionIds, visibleWorkspaceSessionCount } from "./workspace-archive-client.js";
 import type { ArchivedWorkspaceStore, SessionActivityCandidate, SessionStatusActivityCandidate } from "./workspace-archive-client.js";
 import { createCacheRebuildController } from "./cache-rebuild-client.js";
@@ -245,6 +247,7 @@ export function startArchiveClient(require: HostRequire) {
 				...cacheRebuildInvocations(),
 				...deletedWorkspaceInvocations(),
 				...workspaceArchiveInvocations(),
+				...trashInvocations(),
 				{
 					id: "dsh-session-manager#workspaceRegistry/unarchiveSession",
 					service: "workspaceRegistry",
@@ -1018,7 +1021,7 @@ export function startArchiveClient(require: HostRequire) {
 		/**
 		* 归档管理设置页：集中处理筛选、多选、恢复、删除和原生会话导航。
 		*/
-		function ArchivedSessionsSection({ archiveSessions, archiveSession, sessionStore, workspaceStore, unarchiveSession, deleteSession, unarchiveSessions, deleteArchivedSessions, archivedSessionMetadata, openConversation, focusSessionWorkspace, viewState, close, t, diagnoseOrphanSubagents, cleanOrphanSubagents, diagnoseDeletedWorkspaces, cleanDeletedWorkspaces, diagnoseReattachableWorkspaces, restoreWorkspaceHistory, archivedWorkspaceSync, diagnoseSessionCaches, rebuildSessionCaches, refreshCacheLists, searchSessionContent, searchArchivedContent, previewArchivedSession, favoriteSessions, setSessionFavorite, favoriteSync, organizeBatch, useSessionPendingInteraction, useSessionStatus }: ArchiveProps) {
+		function ArchivedSessionsSection({ archiveSessions, archiveSession, sessionStore, workspaceStore, unarchiveSession, deleteSession, unarchiveSessions, deleteArchivedSessions, archivedSessionMetadata, openConversation, focusSessionWorkspace, viewState, close, t, diagnoseOrphanSubagents, cleanOrphanSubagents, diagnoseDeletedWorkspaces, cleanDeletedWorkspaces, diagnoseReattachableWorkspaces, restoreWorkspaceHistory, archivedWorkspaceSync, diagnoseSessionCaches, rebuildSessionCaches, refreshCacheLists, searchSessionContent, searchArchivedContent, previewArchivedSession, favoriteSessions, setSessionFavorite, favoriteSync, organizeBatch, trashEntries, restoreTrashedSessions, purgeTrashedSessions, refreshSessionList, useSessionPendingInteraction, useSessionStatus }: ArchiveProps) {
 			const sessions = (0, react.useSyncExternalStore)(sessionStore.subscribe, sessionStore.getSnapshot);
 			const workspaceState = (0, react.useSyncExternalStore)(workspaceStore.subscribe, workspaceStore.getSnapshot);
 			const archivedWorkspacesFallback = (0, react.useMemo)(() => ({ ready: false, ids: /* @__PURE__ */ new Set<string>(), entries: /* @__PURE__ */ new Map<string, number>(), list: [] as ArchivedWorkspacesState["archivedWorkspaces"] }), []);
@@ -1033,6 +1036,7 @@ export function startArchiveClient(require: HostRequire) {
 			const [archiveTab, setArchiveTab] = (0, react.useState)("archived");
 			const isArchived = archiveTab === "archived";
 			const isWorkspacesTab = archiveTab === "workspaces";
+			const isTrashTab = archiveTab === "trash";
 			const [archiveTarget, setArchiveTarget] = (0, react.useState)<string[] | null>(null);
 			const [archiveGroup, setArchiveGroup] = (0, react.useState)<ArchivedGroup | null>(null);
 			const [stopArchive, setStopArchive] = (0, react.useState)<{ sessionId: string; title: string; kinds: string } | null>(null);
@@ -1359,6 +1363,98 @@ export function startArchiveClient(require: HostRequire) {
 			const navigationActive = (0, react.useRef)(true);
 			const navigationPending = (0, react.useRef)(false);
 			(0, react.useEffect)(() => { navigationActive.current = true; return () => { navigationActive.current = false; }; }, []);
+			// #region 回收站（软删除）
+			const [trashState, setTrashState] = (0, react.useState)({ loading: false, loaded: false, error: null as string | null, entries: [] as TrashEntryView[] });
+			const [trashBusy, setTrashBusy] = (0, react.useState)<string | null>(null);
+			const trashLock = (0, react.useRef)(false);
+			const [purgeTrashTarget, setPurgeTrashTarget] = (0, react.useState)<{ kind: "one"; entry: TrashEntryView } | { kind: "all"; count: number } | null>(null);
+			const loadTrash = async () => {
+				if (typeof trashEntries !== "function") return;
+				setTrashState((prev) => ({ ...prev, loading: true, error: null }));
+				try {
+					const result = await trashEntries();
+					if (!navigationActive.current) return;
+					setTrashState({ loading: false, loaded: true, error: null, entries: result.entries });
+				} catch (reason) {
+					if (!navigationActive.current) return;
+					const message = errorMessage(reason);
+					setTrashState((prev) => ({ ...prev, loading: false, loaded: true, error: message }));
+				}
+			};
+			(0, react.useEffect)(() => {
+				if (!isTrashTab) return;
+				void loadTrash();
+			}, [isTrashTab, trashEntries]);
+			const trashRootEntries = (0, react.useMemo)(() => {
+				const ids = new Set(trashState.entries.map((entry) => entry.sessionId));
+				return trashState.entries.filter((entry) => entry.parentSessionId === undefined || !ids.has(entry.parentSessionId));
+			}, [trashState.entries]);
+			const trashChildCount = (0, react.useMemo)(() => {
+				const count = new Map<string, number>();
+				for (const entry of trashState.entries) {
+					if (entry.parentSessionId === undefined) continue;
+					count.set(entry.parentSessionId, (count.get(entry.parentSessionId) ?? 0) + 1);
+				}
+				return count;
+			}, [trashState.entries]);
+			const formatTrashTime = (ms: number) => {
+				if (!Number.isFinite(ms) || ms <= 0) return "";
+				const date = new Date(ms);
+				const datePart = t("date.ymd", { y: date.getFullYear(), m: date.getMonth() + 1, d: date.getDate() });
+				const timePart = `${String(date.getHours()).padStart(2, "0")}:${String(date.getMinutes()).padStart(2, "0")}`;
+				return t("trash.deletedTime", { time: `${datePart} ${timePart}` });
+			};
+			const formatTrashItemError = (reason: unknown, translate: Translate) => translate("trash.itemFailed", { detail: reason instanceof Error ? reason.message : String(reason) });
+			const restoreTrashEntry = async (entry: TrashEntryView) => {
+				if (trashLock.current || busy || typeof restoreTrashedSessions !== "function") return;
+				trashLock.current = true; setTrashBusy(entry.sessionId); setError(null); setNotice(null);
+				try {
+					const result = await restoreTrashedSessions({ sessionIds: [entry.sessionId] });
+					if (!navigationActive.current) return;
+					if (result.failures.length > 0) {
+						setError(formatBatchFailures(result.failures, t, formatTrashItemError));
+					} else if (result.restoredSessionIds.length === 0 && result.skippedSessionIds.length > 0) {
+						setNotice(t("trash.restoreSkipped"));
+					} else {
+						setNotice(t("trash.restoreSuccess", { n: result.restoredSessionIds.length }));
+					}
+					if (result.restoredSessionIds.length > 0) {
+						void refreshSessionList?.();
+						void loadFavorites();
+					}
+					await loadTrash();
+				} catch (reason) {
+					if (navigationActive.current) setError(t("trash.restoreFailed", { detail: errorMessage(reason) }));
+				} finally {
+					trashLock.current = false;
+					if (navigationActive.current) setTrashBusy(null);
+				}
+			};
+			const confirmPurgeTrash = async () => {
+				if (trashLock.current || busy || purgeTrashTarget === null || typeof purgeTrashedSessions !== "function") return;
+				const target = purgeTrashTarget;
+				trashLock.current = true; setTrashBusy("purge"); setError(null); setNotice(null);
+				try {
+					const input: PurgeTrashInput = target.kind === "all" ? { all: true } : { sessionIds: [target.entry.sessionId] };
+					const result = await purgeTrashedSessions(input);
+					if (!navigationActive.current) return;
+					if (result.failures.length > 0) {
+						setError(formatBatchFailures(result.failures, t, formatTrashItemError));
+					} else if (target.kind === "all") {
+						setNotice(t("trash.purgeAllSuccess", { n: result.purgedSessionIds.length }));
+					} else {
+						setNotice(t("trash.purgeSuccess", { n: result.purgedSessionIds.length }));
+					}
+					setPurgeTrashTarget(null);
+					await loadTrash();
+				} catch (reason) {
+					if (navigationActive.current) setError(t("trash.purgeFailed", { detail: errorMessage(reason) }));
+				} finally {
+					trashLock.current = false;
+					if (navigationActive.current) setTrashBusy(null);
+				}
+			};
+			// #endregion
 			const viewConversation = async (session: { id: string }, restore = false) => {
 				if (busy || navigationPending.current) return;
 				navigationPending.current = true; setBusy(true); setError(null);
@@ -1471,7 +1567,7 @@ export function startArchiveClient(require: HostRequire) {
 			}, [groups, project]);
 			const invalidDate = !validUpdatedRange(dateFrom, dateTo);
             const candidateGroups = sortedGroups.filter(group => project === "all" || project === group.key).map(group => ({ ...group, sessions: group.sessions.filter(session => (!favoritesOnly || favoriteSet.has(session.id)) && matchesUpdatedRange(session.updatedAt, dateFrom, dateTo)) })).filter(group => group.sessions.length);
-            const contentEnabled = !isWorkspacesTab && searchScope === "content" && !invalidDate;
+            const contentEnabled = !isWorkspacesTab && !isTrashTab && searchScope === "content" && !invalidDate;
             const contentSearch = useArchiveSearch(candidateGroups.flatMap(group => group.sessions.map(session => session.id)), query, contentEnabled, searchSessionContent ?? searchArchivedContent);
             const contentMatches = new Map(contentSearch.items.map(item => [item.sessionId, item]));
             const preview = useArchivePreview(previewArchivedSession, isArchived ? workspaceState.archivedSessionIds : []);
@@ -1672,6 +1768,88 @@ export function startArchiveClient(require: HostRequire) {
 				if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
 				return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 			};
+			const renderTrashPanel = () => (0, react_jsx_runtime.jsxs)("section", {
+				className: "dsham_settingsGroup",
+				children: [
+					(0, react_jsx_runtime.jsxs)("div", {
+						className: "dsham_settingsGroupHeading",
+						children: [
+							(0, react_jsx_runtime.jsx)("h3", {
+								className: "dsham_settingsGroupTitle",
+								children: (0, react_jsx_runtime.jsxs)("span", { children: [t("archives.tab.trash"), " (", trashState.entries.length, ")"] })
+							}),
+							trashState.entries.length > 0 && typeof purgeTrashedSessions === "function" && (0, react_jsx_runtime.jsx)("div", {
+								className: "dsham_settingsGroupMeta",
+								children: (0, react_jsx_runtime.jsx)("button", {
+									type: "button",
+									className: "dsham_btnDanger",
+									disabled: busy || trashBusy !== null,
+									onClick: () => { setError(null); setNotice(null); setPurgeTrashTarget({ kind: "all", count: trashState.entries.length }); },
+									children: t("trash.purgeAll")
+								})
+							})
+						]
+					}),
+					(0, react_jsx_runtime.jsx)("div", { style: { padding: "0 10px" }, children: (0, react_jsx_runtime.jsx)("p", { className: "dsham_wsSectionSub", style: { margin: "8px 0" }, children: t("trash.desc") }) }),
+					trashState.error !== null && (0, react_jsx_runtime.jsx)("div", { className: "dsham_settingsError", role: "alert", children: trashState.error }),
+					trashState.loading && trashState.entries.length === 0
+						? (0, react_jsx_runtime.jsx)("div", { className: "dsham_settingsEmpty", children: t("trash.loading") })
+						: trashRootEntries.length === 0
+							? (0, react_jsx_runtime.jsx)("div", { className: "dsham_settingsEmpty", children: t("trash.empty") })
+							: (0, react_jsx_runtime.jsx)("div", {
+								className: "dsham_settingsList",
+								children: trashRootEntries.map((entry) => {
+									const name = entry.title?.trim() ? entry.title : entry.sessionId;
+									const childrenCount = trashChildCount.get(entry.sessionId) ?? 0;
+									const restoring = trashBusy === entry.sessionId;
+									const metaParts = [
+										formatTrashTime(entry.deletedAt),
+										formatWsBytes(entry.sizeBytes),
+										childrenCount > 0 ? t("trash.subagentCount", { n: childrenCount }) : "",
+										entry.missing ? t("trash.missingBadge") : ""
+									].filter((part) => part.length > 0);
+									return (0, react_jsx_runtime.jsxs)("div", {
+										className: "dsham_settingsRow",
+										"data-dsham-trash-session": entry.sessionId,
+										children: [
+											(0, react_jsx_runtime.jsx)(_deepseek_ai_dsh_client_ui_primitives.IconTrashOutlineRegular, { size: 16 }),
+											(0, react_jsx_runtime.jsxs)("div", {
+												className: "dsham_settingsContent",
+												children: [
+													(0, react_jsx_runtime.jsx)("div", { style: { fontSize: 13, fontWeight: 600 }, children: name }),
+													entry.cwd && (0, react_jsx_runtime.jsx)("div", { className: "dsham_wsPath", children: entry.cwd }),
+													(0, react_jsx_runtime.jsx)("div", { className: "dsham_settingsMeta", children: metaParts.join(" · ") })
+												]
+											}),
+											(0, react_jsx_runtime.jsxs)("div", {
+												className: "dsham_settingsActions",
+												children: [
+													typeof restoreTrashedSessions === "function" && (0, react_jsx_runtime.jsx)(_deepseek_ai_dsh_client_ui_primitives.Button, {
+														variant: "outline",
+														size: "sm",
+														disabled: busy || trashBusy !== null,
+														onClick: () => { void restoreTrashEntry(entry); },
+														children: restoring ? t("trash.restoring") : t("trash.restore")
+													}),
+													typeof purgeTrashedSessions === "function" && (0, react_jsx_runtime.jsx)("button", {
+														type: "button",
+														className: "dsham_btnDanger",
+														disabled: busy || trashBusy !== null,
+														onClick: () => { setError(null); setNotice(null); setPurgeTrashTarget({ kind: "one", entry }); },
+														children: t("trash.purge")
+													})
+												]
+											})
+										]
+									}, entry.sessionId);
+								})
+							})
+				]
+			});
+			const purgeTrashTitle = purgeTrashTarget === null ? "" : purgeTrashTarget.kind === "all" ? t("trash.purgeConfirmAllTitle") : t("trash.purgeConfirmTitle");
+			const purgeTrashDescription = purgeTrashTarget === null ? void 0 : purgeTrashTarget.kind === "all"
+				? t("trash.purgeConfirmAllDesc", { n: purgeTrashTarget.count })
+				: t("trash.purgeConfirmOneDesc", { name: purgeTrashTarget.entry.title?.trim() ? purgeTrashTarget.entry.title : purgeTrashTarget.entry.sessionId });
 
 			return (0, react_jsx_runtime.jsxs)("section", {
 				className: "dsham_settings",
@@ -1683,7 +1861,7 @@ export function startArchiveClient(require: HostRequire) {
 					className: "dsham_settingsHeaderCard",
 					children: [(0, react_jsx_runtime.jsxs)("div", { className: "dsham_settingsTitleRow", children: [(0, react_jsx_runtime.jsx)("h2", { children: t("archives.title") }), (0, react_jsx_runtime.jsxs)("div", { className: "dsham_settingsLinks", children: [(0, react_jsx_runtime.jsx)(_deepseek_ai_dsh_client_ui_primitives.Button, { variant: "outline", size: "sm", "aria-label": t("archives.viewProject"), icon: (0, react_jsx_runtime.jsx)(GithubMark16, {}), onClick: () => window.open("https://github.com/ZixinYZX/dsh-session-manager", "_blank", "noreferrer"), children: t("archives.viewProject") }), (0, react_jsx_runtime.jsx)(_deepseek_ai_dsh_client_ui_primitives.Button, { variant: "outline", size: "sm", "aria-label": t("archives.feedback"), icon: (0, react_jsx_runtime.jsx)(FeedbackIcon, {}), onClick: () => window.open("https://github.com/ZixinYZX/dsh-session-manager/issues", "_blank", "noreferrer"), children: t("archives.feedback") })] })] }), (0, react_jsx_runtime.jsx)("p", { className: "dsham_settingsIntro", children: t("archives.description") })]
 					}), react.createElement("div", tabsShell(busy || unarchivingSessionIds.size > 0, (0, react_jsx_runtime.jsx)(_deepseek_ai_dsh_client_ui_primitives.SegmentedTabs, {
-						className: "dsham_archiveTabs", label: t("archives.title"), value: isWorkspacesTab ? "workspaces" : isArchived ? "archived" : "unarchived", onChange: (value: string) => switchTab(value === "workspaces" ? "workspaces" : value === "unarchived" ? "unarchived" : "archived"),
+						className: "dsham_archiveTabs", label: t("archives.title"), value: isWorkspacesTab ? "workspaces" : isTrashTab ? "trash" : isArchived ? "archived" : "unarchived", onChange: (value: string) => switchTab(value === "workspaces" ? "workspaces" : value === "trash" ? "trash" : value === "unarchived" ? "unarchived" : "archived"),
 					items: [
 						{
 							value: "archived",
@@ -1720,10 +1898,22 @@ export function startArchiveClient(require: HostRequire) {
 							}),
 							id: "dsham-tab-workspaces",
 							panelId: "dsham-archive-panel"
+						},
+						{
+							value: "trash",
+							label: (0, react_jsx_runtime.jsxs)("span", {
+								className: "dsham_tabLabel",
+								children: [
+									(0, react_jsx_runtime.jsx)(_deepseek_ai_dsh_client_ui_primitives.IconTrashOutlineRegular, { size: 14 }),
+									(0, react_jsx_runtime.jsx)("span", { children: t("archives.tab.trash") })
+								]
+							}),
+							id: "dsham-tab-trash",
+							panelId: "dsham-archive-panel"
 						}
 					]
 					})))]
-				}), (0, react_jsx_runtime.jsxs)("div", { id: "dsham-archive-panel", role: "region", "aria-label": t(isWorkspacesTab ? "archives.tab.workspaces" : isArchived ? "archives.tab.archived" : "archives.tab.unarchived"), children: [(0, react_jsx_runtime.jsx)("div", {
+				}), (0, react_jsx_runtime.jsxs)("div", { id: "dsham-archive-panel", role: "region", "aria-label": t(isWorkspacesTab ? "archives.tab.workspaces" : isTrashTab ? "archives.tab.trash" : isArchived ? "archives.tab.archived" : "archives.tab.unarchived"), children: [!isTrashTab && (0, react_jsx_runtime.jsx)("div", {
 					className: "dsham_settingsToolbar",
 					children: (0, react_jsx_runtime.jsxs)("div", {
 						className: "dsham_settingsSearch",
@@ -1792,7 +1982,7 @@ export function startArchiveClient(require: HostRequire) {
 							})
 						]
 					})
-				}), !isWorkspacesTab && react.createElement("style", null, discoveryCss), !isWorkspacesTab && react.createElement(SearchStatus, { state: contentSearch, t }), !isWorkspacesTab && organizeBatch && (0, react_jsx_runtime.jsx)(OrganizerPanel, {
+				}), !isWorkspacesTab && !isTrashTab && react.createElement("style", null, discoveryCss), !isWorkspacesTab && !isTrashTab && react.createElement(SearchStatus, { state: contentSearch, t }), !isWorkspacesTab && !isTrashTab && organizeBatch && (0, react_jsx_runtime.jsx)(OrganizerPanel, {
 					t, archived: isArchived, busy: busy || favoriteBusy || unarchivingSessionIds.size > 0, ready: favoritesReady,
 					days: idleDays, onDays: setIdleDays, count: idleCandidates.length,
 					onPreview: () => { requestArchive(idleCandidates); setIdleRequest(true); },
@@ -1985,7 +2175,7 @@ export function startArchiveClient(require: HostRequire) {
 							]
 						})
 					]
-				}) : (0, react_jsx_runtime.jsxs)(react_jsx_runtime.Fragment, {
+				}) : isTrashTab ? renderTrashPanel() : (0, react_jsx_runtime.jsxs)(react_jsx_runtime.Fragment, {
 					children: [groups.length > 0 && (0, react_jsx_runtime.jsx)(ArchiveSelectionToolbar, {
 					selectedCount: selectedSessionIds.length,
 					hiddenCount: selectedSessionIds.length - selectedVisibleCount,
@@ -2086,6 +2276,14 @@ export function startArchiveClient(require: HostRequire) {
 						busy && (0, react_jsx_runtime.jsxs)("div", { role: "status", children: [deleteTarget?.kind === "batch" ? t("archives.deleteBatchPending") : t("deleteSession.pending"), batchProgress ? (0, react_jsx_runtime.jsx)("progress", { value: batchProgress.done, max: Math.max(1, batchProgress.total), "aria-label": t("organizer.progress") }) : deleteTarget?.kind === "batch" && (0, react_jsx_runtime.jsx)("progress", { "aria-label": t("organizer.progress") }), batchProgress && t("organizer.progressCount", { done: batchProgress.done, total: batchProgress.total })] }),
 						error !== null && (0, react_jsx_runtime.jsx)("div", { className: "dsham_settingsError", role: "alert", children: error })
 					] })
+				}), (0, react_jsx_runtime.jsx)(SettingsModal, {
+					t,
+					open: purgeTrashTarget !== null,
+					onClose: () => { if (busy || trashBusy !== null) return; setPurgeTrashTarget(null); },
+					title: purgeTrashTitle,
+					...purgeTrashDescription === void 0 ? {} : { description: purgeTrashDescription },
+					footer: (0, react_jsx_runtime.jsxs)(react_jsx_runtime.Fragment, { children: [modalFooterButton({ disabled: busy || trashBusy !== null, onClick: () => { if (!busy && trashBusy === null) setPurgeTrashTarget(null); }, children: t("cancel") }), modalFooterButton({ danger: true, disabled: busy || trashBusy !== null, onClick: () => { void confirmPurgeTrash(); }, children: t("trash.purgeConfirmAction") })] }),
+					children: error !== null && (0, react_jsx_runtime.jsx)("div", { className: "dsham_settingsError", role: "alert", children: error })
 				}), (0, react_jsx_runtime.jsx)(SettingsModal, {
 					t,
 					open: deletedWorkspaceTarget !== null,
@@ -3416,13 +3614,13 @@ export function startArchiveClient(require: HostRequire) {
 			"archives.restoreSuccess": "已恢复 {n} 个已归档聊天。",
 			"archives.restoreBatchFailed": "批量恢复失败：{detail}",
 			"archives.deleteSelectedTitle": "删除所选已归档聊天",
-			"archives.deleteSelectedDesc": "将永久删除所选的 {n} 个已归档聊天及其子代理（含正在运行的）和记录。其他聊天不会受影响，此操作不可恢复。",
+			"archives.deleteSelectedDesc": "将删除所选的 {n} 个已归档聊天及其子代理（含正在运行的）和记录，并移入回收站。其他聊天不会受影响，可在回收站中恢复或彻底删除。",
 			"archives.deleteSelectedConfirm": "删除所选聊天",
 			"archives.deleteProjectTitle": "删除“{name}”中的已归档聊天",
-			"archives.deleteProjectDesc": "将永久删除“{name}”中的 {n} 个已归档聊天及其子代理和记录。项目目录和未归档聊天不会受影响，此操作不可恢复。",
+			"archives.deleteProjectDesc": "将删除“{name}”中的 {n} 个已归档聊天及其子代理和记录，并移入回收站。项目目录和未归档聊天不会受影响，可在回收站中恢复或彻底删除。",
 			"archives.deleteProjectConfirm": "删除项目全部聊天",
 			"archives.deleteUngroupedTitle": "删除未分组的已归档聊天",
-			"archives.deleteUngroupedDesc": "将永久删除未分组中的 {n} 个已归档聊天及其子代理和记录。其他项目和未归档聊天不会受影响，此操作不可恢复。",
+			"archives.deleteUngroupedDesc": "将删除未分组中的 {n} 个已归档聊天及其子代理和记录，并移入回收站。其他项目和未归档聊天不会受影响，可在回收站中恢复或彻底删除。",
 			"archives.deleteUngroupedConfirm": "删除未分组的全部聊天",
 			"archives.deleteBatchPending": "正在删除已归档聊天…",
 			"archives.deleteSuccess": "已删除 {n} 个已归档聊天。",
@@ -3440,7 +3638,7 @@ export function startArchiveClient(require: HostRequire) {
 			"archives.forkFailed": "分叉会话失败：{detail}",
 			"deleteSession.title": "删除会话",
 			"deleteSession.confirmTitle": "删除会话？",
-			"deleteSession.desc": "将永久删除会话“{name}”及其子代理（含正在运行的）和全部记录（对话内容、统计、缓存），此操作不可恢复。",
+			"deleteSession.desc": "将删除会话“{name}”及其子代理（含正在运行的）和记录，并移入回收站；可在“设置 → 归档会话 → 回收站”中恢复。",
 			"deleteSession.pending": "正在删除会话…",
 			"deleteSession.unknown": "会话已不存在或已被删除。",
 			"deleteSession.failed": "删除会话失败：{detail}",
@@ -3462,6 +3660,33 @@ export function startArchiveClient(require: HostRequire) {
 			"hideWorkspace.pending": "正在归档工作区…",
 			"hideWorkspace.success": "已归档工作区“{name}”",
 			"archives.tab.workspaces": "工作区",
+			"archives.tab.trash": "回收站",
+			"trash.desc": "删除的会话会先移入回收站；可在这里恢复（回到原工作区与归档、置顶、收藏状态）或彻底删除。超过保留天数的条目会自动清理。",
+			"trash.empty": "回收站是空的。",
+			"trash.loading": "正在读取回收站…",
+			"trash.restore": "恢复",
+			"trash.restoring": "恢复中…",
+			"trash.restoreSkipped": "会话已存在，无需恢复。",
+			"trash.restoreSuccess": "已恢复 {n} 个会话。",
+			"trash.restoreFailed": "恢复会话失败：{detail}",
+			"trash.purge": "彻底删除",
+			"trash.purgeAll": "清空回收站",
+			"trash.purgeSuccess": "已彻底删除 {n} 个会话。",
+			"trash.purgeAllSuccess": "已清空回收站（{n} 个会话）。",
+			"trash.purgeFailed": "彻底删除失败：{detail}",
+			"trash.itemFailed": "操作失败：{detail}",
+			"trash.purgeConfirmTitle": "彻底删除回收站会话？",
+			"trash.purgeConfirmOneDesc": "将永久删除“{name}”及其子代理和记录，此操作不可恢复。",
+			"trash.purgeConfirmAllTitle": "清空回收站？",
+			"trash.purgeConfirmAllDesc": "将永久删除回收站中的 {n} 个会话及其记录，此操作不可恢复。",
+			"trash.purgeConfirmAction": "彻底删除",
+			"trash.missingBadge": "文件已丢失",
+			"trash.deletedTime": "删除于 {time}",
+			"trash.subagentCount": "含 {n} 个子代理",
+			"autoArchive.title": "闲置自动归档",
+			"autoArchive.desc": "超过设定天数未活跃的会话会自动归档（0 表示关闭；收藏、置顶与正在使用的会话不受影响）",
+			"trashRetention.title": "回收站保留天数",
+			"trashRetention.desc": "删除的会话在回收站中保留超过该天数后自动彻底删除（0 表示永久保留）",
 			"archives.searchWorkspaces": "搜索工作区名称或路径…",
 			"archives.workspacesArchivedTitle": "已归档工作区（{n}）",
 			"archives.workspacesArchivedEmpty": "暂无已归档的工作区。",
@@ -3567,13 +3792,13 @@ export function startArchiveClient(require: HostRequire) {
 			"archives.restoreSuccess": "Restored {n} archived chats.",
 			"archives.restoreBatchFailed": "Could not restore the archived chats: {detail}",
 			"archives.deleteSelectedTitle": "Delete selected archived chats",
-			"archives.deleteSelectedDesc": "This permanently deletes the selected {n} archived chats, their child agents (including any that are still running), and their records. Other chats are not affected. This cannot be undone.",
+			"archives.deleteSelectedDesc": "Deletes the selected {n} archived chats, their child agents (including any that are still running), and their records, moving them to Trash. Other chats are not affected; restore or permanently delete them from Trash.",
 			"archives.deleteSelectedConfirm": "Delete selected chats",
 			"archives.deleteProjectTitle": "Delete archived chats in {name}",
-			"archives.deleteProjectDesc": "This permanently deletes the {n} archived chats in {name}, their child agents, and their records. The project directory and unarchived chats are not affected. This cannot be undone.",
+			"archives.deleteProjectDesc": "Deletes the {n} archived chats in {name}, their child agents, and their records, moving them to Trash. The project directory and unarchived chats are not affected; restore or permanently delete them from Trash.",
 			"archives.deleteProjectConfirm": "Delete all project chats",
 			"archives.deleteUngroupedTitle": "Delete ungrouped archived chats",
-			"archives.deleteUngroupedDesc": "This permanently deletes the {n} ungrouped archived chats, their child agents, and their records. Other projects and unarchived chats are not affected. This cannot be undone.",
+			"archives.deleteUngroupedDesc": "Deletes the {n} ungrouped archived chats, their child agents, and their records, moving them to Trash. Other projects and unarchived chats are not affected; restore or permanently delete them from Trash.",
 			"archives.deleteUngroupedConfirm": "Delete all ungrouped chats",
 			"archives.deleteBatchPending": "Deleting archived chats…",
 			"archives.deleteSuccess": "Deleted {n} archived chats.",
@@ -3591,7 +3816,7 @@ export function startArchiveClient(require: HostRequire) {
 			"archives.forkFailed": "Could not fork the session: {detail}",
 			"deleteSession.title": "Delete session",
 			"deleteSession.confirmTitle": "Delete session?",
-			"deleteSession.desc": "This permanently deletes session “{name}”, its child agents (including any that are still running), and all of its records (conversation, stats, cache). This cannot be undone.",
+			"deleteSession.desc": "Deletes session “{name}”, its child agents (including any that are still running), and its records, moving them to Trash. You can restore them from Settings → Archived sessions → Trash.",
 			"deleteSession.pending": "Deleting session…",
 			"deleteSession.unknown": "This session no longer exists or was already deleted.",
 			"deleteSession.failed": "Could not delete the session: {detail}",
@@ -3613,6 +3838,33 @@ export function startArchiveClient(require: HostRequire) {
 			"hideWorkspace.pending": "Archiving workspace…",
 			"hideWorkspace.success": "Archived workspace “{name}”",
 			"archives.tab.workspaces": "Workspaces",
+			"archives.tab.trash": "Trash",
+			"trash.desc": "Deleted sessions are moved to Trash first; restore them here (back to their workspace, archive, pin and favorite state) or delete them permanently. Entries older than the retention period are cleaned up automatically.",
+			"trash.empty": "Trash is empty.",
+			"trash.loading": "Loading Trash…",
+			"trash.restore": "Restore",
+			"trash.restoring": "Restoring…",
+			"trash.restoreSkipped": "The session already exists; nothing to restore.",
+			"trash.restoreSuccess": "Restored {n} session(s).",
+			"trash.restoreFailed": "Could not restore the session: {detail}",
+			"trash.purge": "Delete forever",
+			"trash.purgeAll": "Empty Trash",
+			"trash.purgeSuccess": "Permanently deleted {n} session(s).",
+			"trash.purgeAllSuccess": "Emptied Trash ({n} session(s)).",
+			"trash.purgeFailed": "Could not delete permanently: {detail}",
+			"trash.itemFailed": "Operation failed: {detail}",
+			"trash.purgeConfirmTitle": "Permanently delete this trashed session?",
+			"trash.purgeConfirmOneDesc": "This permanently deletes “{name}”, its child agents, and its records. This cannot be undone.",
+			"trash.purgeConfirmAllTitle": "Empty Trash?",
+			"trash.purgeConfirmAllDesc": "This permanently deletes the {n} session(s) in Trash and their records. This cannot be undone.",
+			"trash.purgeConfirmAction": "Delete forever",
+			"trash.missingBadge": "Files missing",
+			"trash.deletedTime": "Deleted {time}",
+			"trash.subagentCount": "{n} child agent(s)",
+			"autoArchive.title": "Auto-archive idle sessions",
+			"autoArchive.desc": "Automatically archive sessions idle for longer than this many days (0 disables; favorites, pinned and in-use sessions are skipped)",
+			"trashRetention.title": "Trash retention days",
+			"trashRetention.desc": "Permanently delete trashed sessions after this many days (0 keeps them forever)",
 			"archives.searchWorkspaces": "Search workspace name or path…",
 			"archives.workspacesArchivedTitle": "Archived workspaces ({n})",
 			"archives.workspacesArchivedEmpty": "No archived workspaces yet.",
@@ -3717,13 +3969,13 @@ export function startArchiveClient(require: HostRequire) {
 			"archives.restoreSuccess": "Восстановлено заархивированных чатов: {n}.",
 			"archives.restoreBatchFailed": "Не удалось восстановить заархивированные чаты: {detail}",
 			"archives.deleteSelectedTitle": "Удалить выбранные заархивированные чаты",
-			"archives.deleteSelectedDesc": "Это окончательно удалит выбранные {n} заархивированных чатов, их дочерние агенты (включая ещё работающие) и их записи. Другие чаты не затрагиваются. Это действие необратимо.",
+			"archives.deleteSelectedDesc": "Удалит выбранные {n} заархивированных чатов, их дочерние агенты (включая ещё работающие) и записи в корзину. Другие чаты не затрагиваются; восстановить или удалить навсегда можно в корзине.",
 			"archives.deleteSelectedConfirm": "Удалить выбранные чаты",
 			"archives.deleteProjectTitle": "Удалить заархивированные чаты в {name}",
-			"archives.deleteProjectDesc": "Это окончательно удалит {n} заархивированных чатов в {name}, их дочерние агенты и записи. Каталог проекта и незаархивированные чаты не затрагиваются. Это действие необратимо.",
+			"archives.deleteProjectDesc": "Удалит {n} заархивированных чатов в {name}, их дочерние агенты и записи в корзину. Каталог проекта и незаархивированные чаты не затрагиваются; восстановить или удалить навсегда можно в корзине.",
 			"archives.deleteProjectConfirm": "Удалить все чаты проекта",
 			"archives.deleteUngroupedTitle": "Удалить несгруппированные заархивированные чаты",
-			"archives.deleteUngroupedDesc": "Это окончательно удалит {n} несгруппированных заархивированных чатов, их дочерние агенты и записи. Другие проекты и незаархивированные чаты не затрагиваются. Это действие необратимо.",
+			"archives.deleteUngroupedDesc": "Удалит {n} несгруппированных заархивированных чатов, их дочерние агенты и записи в корзину. Другие проекты и незаархивированные чаты не затрагиваются; восстановить или удалить навсегда можно в корзине.",
 			"archives.deleteUngroupedConfirm": "Удалить все несгруппированные чаты",
 			"archives.deleteBatchPending": "Удаление заархивированных чатов…",
 			"archives.deleteSuccess": "Удалено заархивированных чатов: {n}.",
@@ -3741,7 +3993,7 @@ export function startArchiveClient(require: HostRequire) {
 			"archives.forkFailed": "Не удалось создать ветку сессии: {detail}",
 			"deleteSession.title": "Удалить сессию",
 			"deleteSession.confirmTitle": "Удалить сессию?",
-			"deleteSession.desc": "Это окончательно удалит сессию «{name}», её дочерние агенты (включая ещё работающие) и все её записи (разговор, статистику, кэш). Это действие необратимо.",
+			"deleteSession.desc": "Удалит сессию «{name}», её дочерние агенты (включая ещё работающие) и записи, переместив их в корзину. Восстановить можно в разделе «Настройки → Архивированные сессии → Корзина».",
 			"deleteSession.pending": "Удаление сессии…",
 			"deleteSession.unknown": "Эта сессия больше не существует или уже удалена.",
 			"deleteSession.failed": "Не удалось удалить сессию: {detail}",
@@ -3763,6 +4015,33 @@ export function startArchiveClient(require: HostRequire) {
 			"hideWorkspace.pending": "Архивация рабочей области…",
 			"hideWorkspace.success": "Рабочая область «{name}» архивирована",
 			"archives.tab.workspaces": "Рабочие области",
+			"archives.tab.trash": "Корзина",
+			"trash.desc": "Удалённые сессии сначала попадают в корзину; здесь их можно восстановить (с рабочим пространством, архивом, закреплением и избранным) или удалить навсегда. Записи старше срока хранения очищаются автоматически.",
+			"trash.empty": "Корзина пуста.",
+			"trash.loading": "Загрузка корзины…",
+			"trash.restore": "Восстановить",
+			"trash.restoring": "Восстановление…",
+			"trash.restoreSkipped": "Сессия уже существует, восстанавливать не нужно.",
+			"trash.restoreSuccess": "Восстановлено сессий: {n}.",
+			"trash.restoreFailed": "Не удалось восстановить сессию: {detail}",
+			"trash.purge": "Удалить навсегда",
+			"trash.purgeAll": "Очистить корзину",
+			"trash.purgeSuccess": "Навсегда удалено сессий: {n}.",
+			"trash.purgeAllSuccess": "Корзина очищена (сессий: {n}).",
+			"trash.purgeFailed": "Не удалось удалить навсегда: {detail}",
+			"trash.itemFailed": "Ошибка операции: {detail}",
+			"trash.purgeConfirmTitle": "Удалить сессию из корзины навсегда?",
+			"trash.purgeConfirmOneDesc": "Сессия «{name}», её дочерние агенты и записи будут удалены безвозвратно.",
+			"trash.purgeConfirmAllTitle": "Очистить корзину?",
+			"trash.purgeConfirmAllDesc": "Все сессии в корзине ({n}) и их записи будут удалены безвозвратно.",
+			"trash.purgeConfirmAction": "Удалить навсегда",
+			"trash.missingBadge": "Файлы отсутствуют",
+			"trash.deletedTime": "Удалено {time}",
+			"trash.subagentCount": "Дочерних агентов: {n}",
+			"autoArchive.title": "Автоархивация неактивных сессий",
+			"autoArchive.desc": "Сессии, неактивные дольше указанного числа дней, архивируются автоматически (0 — выключено; избранные, закреплённые и открытые сессии не затрагиваются)",
+			"trashRetention.title": "Срок хранения в корзине (дней)",
+			"trashRetention.desc": "Сессии в корзине старше этого срока удаляются навсегда (0 — хранить бессрочно)",
 			"archives.searchWorkspaces": "Поиск по названию или пути…",
 			"archives.workspacesArchivedTitle": "Архивированные рабочие области ({n})",
 			"archives.workspacesArchivedEmpty": "Нет архивированных рабочих областей.",
@@ -3865,13 +4144,13 @@ export function startArchiveClient(require: HostRequire) {
 			"archives.restoreSuccess": "{n} 件のアーカイブ済みチャットを復元しました。",
 			"archives.restoreBatchFailed": "一括復元に失敗しました：{detail}",
 			"archives.deleteSelectedTitle": "選択したアーカイブ済みチャットを削除",
-			"archives.deleteSelectedDesc": "選択した {n} 件のアーカイブ済みチャット、そのサブエージェント（実行中を含む）およびログを完全に削除します。他のチャットには影響しません。この操作は元に戻せません。",
+			"archives.deleteSelectedDesc": "選択した {n} 件のアーカイブ済みチャット、そのサブエージェント（実行中を含む）およびログを削除してゴミ箱へ移動します。他のチャットには影響しません。ゴミ箱から復元または完全削除できます。",
 			"archives.deleteSelectedConfirm": "選択したチャットを削除",
 			"archives.deleteProjectTitle": "「{name}」内のアーカイブ済みチャットを削除",
-			"archives.deleteProjectDesc": "「{name}」内の {n} 件のアーカイブ済みチャット、そのサブエージェントおよびログを完全に削除します。プロジェクトフォルダーや未アーカイブのチャットには影響しません。この操作は元に戻せません。",
+			"archives.deleteProjectDesc": "「{name}」内の {n} 件のアーカイブ済みチャット、そのサブエージェントおよびログを削除してゴミ箱へ移動します。プロジェクトフォルダーや未アーカイブのチャットには影響しません。ゴミ箱から復元または完全削除できます。",
 			"archives.deleteProjectConfirm": "プロジェクトの全チャットを削除",
 			"archives.deleteUngroupedTitle": "未分類のアーカイブ済みチャットを削除",
-			"archives.deleteUngroupedDesc": "未分類の {n} 件のアーカイブ済みチャット、そのサブエージェントおよびログを完全に削除します。他のプロジェクトや未アーカイブのチャットには影響しません。この操作は元に戻せません。",
+			"archives.deleteUngroupedDesc": "未分類の {n} 件のアーカイブ済みチャット、そのサブエージェントおよびログを削除してゴミ箱へ移動します。他のプロジェクトや未アーカイブのチャットには影響しません。ゴミ箱から復元または完全削除できます。",
 			"archives.deleteUngroupedConfirm": "未分類の全チャットを削除",
 			"archives.deleteBatchPending": "アーカイブ済みチャットを削除中…",
 			"archives.deleteSuccess": "{n} 件のアーカイブ済みチャットを削除しました。",
@@ -3889,7 +4168,7 @@ export function startArchiveClient(require: HostRequire) {
 			"archives.forkFailed": "セッションの分岐に失敗しました：{detail}",
 			"deleteSession.title": "セッションを削除",
 			"deleteSession.confirmTitle": "セッションを削除しますか？",
-			"deleteSession.desc": "セッション「{name}」、そのサブエージェント（実行中を含む）およびすべてのログ（対話内容、統計、キャッシュ）を完全に削除します。この操作は元に戻せません。",
+			"deleteSession.desc": "セッション「{name}」、そのサブエージェント（実行中を含む）およびログを削除してゴミ箱へ移動します。「設定 → アーカイブ済みセッション → ゴミ箱」から復元できます。",
 			"deleteSession.pending": "セッションを削除中…",
 			"deleteSession.unknown": "セッションが存在しないか、既に削除されています。",
 			"deleteSession.failed": "セッションの削除に失敗しました：{detail}",
@@ -3911,6 +4190,33 @@ export function startArchiveClient(require: HostRequire) {
 			"hideWorkspace.pending": "ワークスペースをアーカイブ中…",
 			"hideWorkspace.success": "ワークスペース「{name}」をアーカイブしました",
 			"archives.tab.workspaces": "ワークスペース",
+			"archives.tab.trash": "ゴミ箱",
+			"trash.desc": "削除したセッションはまずゴミ箱に移動します。ここで復元（ワークスペース・アーカイブ・ピン留め・お気に入りの状態を含む）または完全削除ができます。保持期間を過ぎた項目は自動的に削除されます。",
+			"trash.empty": "ゴミ箱は空です。",
+			"trash.loading": "ゴミ箱を読み込み中…",
+			"trash.restore": "復元",
+			"trash.restoring": "復元中…",
+			"trash.restoreSkipped": "セッションは既に存在するため、復元は不要です。",
+			"trash.restoreSuccess": "{n} 件のセッションを復元しました。",
+			"trash.restoreFailed": "セッションの復元に失敗しました：{detail}",
+			"trash.purge": "完全に削除",
+			"trash.purgeAll": "ゴミ箱を空にする",
+			"trash.purgeSuccess": "{n} 件のセッションを完全に削除しました。",
+			"trash.purgeAllSuccess": "ゴミ箱を空にしました（{n} 件）。",
+			"trash.purgeFailed": "完全削除に失敗しました：{detail}",
+			"trash.itemFailed": "操作に失敗しました：{detail}",
+			"trash.purgeConfirmTitle": "ゴミ箱のセッションを完全に削除しますか？",
+			"trash.purgeConfirmOneDesc": "「{name}」、そのサブエージェントおよびログを完全に削除します。この操作は元に戻せません。",
+			"trash.purgeConfirmAllTitle": "ゴミ箱を空にしますか？",
+			"trash.purgeConfirmAllDesc": "ゴミ箱にある {n} 件のセッションとログを完全に削除します。この操作は元に戻せません。",
+			"trash.purgeConfirmAction": "完全に削除",
+			"trash.missingBadge": "ファイルがありません",
+			"trash.deletedTime": "{time} に削除",
+			"trash.subagentCount": "サブエージェント {n} 件を含む",
+			"autoArchive.title": "アイドルセッションの自動アーカイブ",
+			"autoArchive.desc": "指定日数以上操作のないセッションを自動でアーカイブします（0 で無効。お気に入り・ピン留め・使用中のセッションは対象外）",
+			"trashRetention.title": "ゴミ箱の保持日数",
+			"trashRetention.desc": "削除したセッションはこの日数を過ぎると自動的に完全削除されます（0 で永久保持）",
 			"archives.searchWorkspaces": "ワークスペース名またはパスを検索…",
 			"archives.workspacesArchivedTitle": "アーカイブ済みワークスペース（{n}）",
 			"archives.workspacesArchivedEmpty": "アーカイブ済みのワークスペースはありません。",
@@ -4014,13 +4320,13 @@ export function startArchiveClient(require: HostRequire) {
 			"archives.restoreSuccess": "Se restauraron {n} chats archivados.",
 			"archives.restoreBatchFailed": "No se pudieron restaurar los chats archivados: {detail}",
 			"archives.deleteSelectedTitle": "Eliminar chats archivados seleccionados",
-			"archives.deleteSelectedDesc": "Esto eliminará permanentemente los {n} chats archivados seleccionados, sus subagentes (incluidos los que aún se estén ejecutando) y sus registros. Otros chats no se verán afectados. Esto no se puede deshacer.",
+			"archives.deleteSelectedDesc": "Elimina los {n} chats archivados seleccionados, sus subagentes (incluidos los que aún se estén ejecutando) y sus registros, y los mueve a la papelera. Otros chats no se verán afectados; restaura o elimina permanentemente desde la papelera.",
 			"archives.deleteSelectedConfirm": "Eliminar chats seleccionados",
 			"archives.deleteProjectTitle": "Eliminar chats archivados en {name}",
-			"archives.deleteProjectDesc": "Esto eliminará permanentemente los {n} chats archivados en {name}, sus subagentes y sus registros. El directorio del proyecto y los chats no archivados no se verán afectados. Esto no se puede deshacer.",
+			"archives.deleteProjectDesc": "Elimina los {n} chats archivados en {name}, sus subagentes y sus registros, y los mueve a la papelera. El directorio del proyecto y los chats no archivados no se verán afectados; restaura o elimina permanentemente desde la papelera.",
 			"archives.deleteProjectConfirm": "Eliminar todos los chats del proyecto",
 			"archives.deleteUngroupedTitle": "Eliminar chats archivados no agrupados",
-			"archives.deleteUngroupedDesc": "Esto eliminará permanentemente los {n} chats archivados no agrupados, sus subagentes y sus registros. Otros proyectos y chats no archivados no se verán afectados. Esto no se puede deshacer.",
+			"archives.deleteUngroupedDesc": "Elimina los {n} chats archivados no agrupados, sus subagentes y sus registros, y los mueve a la papelera. Otros proyectos y chats no archivados no se verán afectados; restaura o elimina permanentemente desde la papelera.",
 			"archives.deleteUngroupedConfirm": "Eliminar todos los chats no agrupados",
 			"archives.deleteBatchPending": "Eliminando chats archivados…",
 			"archives.deleteSuccess": "Se eliminaron {n} chats archivados.",
@@ -4038,7 +4344,7 @@ export function startArchiveClient(require: HostRequire) {
 			"archives.forkFailed": "No se pudo bifurcar la sesión: {detail}",
 			"deleteSession.title": "Eliminar sesión",
 			"deleteSession.confirmTitle": "¿Eliminar sesión?",
-			"deleteSession.desc": "Esto eliminará permanentemente la sesión “{name}”, sus subagentes (incluidos los que aún se estén ejecutando) y todos sus registros (conversación, estadísticas, caché). Esto no se puede deshacer.",
+			"deleteSession.desc": "Elimina la sesión “{name}”, sus subagentes (incluidos los que aún se estén ejecutando) y sus registros, y los mueve a la papelera. Puedes restaurarlos en Configuración → Sesiones archivadas → Papelera.",
 			"deleteSession.pending": "Eliminando sesión…",
 			"deleteSession.unknown": "Esta sesión ya no existe o ya fue eliminada.",
 			"deleteSession.failed": "No se pudo eliminar la sesión: {detail}",
@@ -4060,6 +4366,33 @@ export function startArchiveClient(require: HostRequire) {
 			"hideWorkspace.pending": "Archivando espacio de trabajo…",
 			"hideWorkspace.success": "Espacio de trabajo “{name}” archivado",
 			"archives.tab.workspaces": "Espacios de trabajo",
+			"archives.tab.trash": "Papelera",
+			"trash.desc": "Las sesiones eliminadas se mueven primero a la papelera; aquí puedes restaurarlas (a su espacio de trabajo, archivo, fijado y favorito) o eliminarlas definitivamente. Las entradas que superan el período de retención se limpian automáticamente.",
+			"trash.empty": "La papelera está vacía.",
+			"trash.loading": "Cargando papelera…",
+			"trash.restore": "Restaurar",
+			"trash.restoring": "Restaurando…",
+			"trash.restoreSkipped": "La sesión ya existe; no hay nada que restaurar.",
+			"trash.restoreSuccess": "Se restauraron {n} sesiones.",
+			"trash.restoreFailed": "No se pudo restaurar la sesión: {detail}",
+			"trash.purge": "Eliminar para siempre",
+			"trash.purgeAll": "Vaciar papelera",
+			"trash.purgeSuccess": "Se eliminaron definitivamente {n} sesiones.",
+			"trash.purgeAllSuccess": "Papelera vaciada ({n} sesiones).",
+			"trash.purgeFailed": "No se pudo eliminar definitivamente: {detail}",
+			"trash.itemFailed": "La operación falló: {detail}",
+			"trash.purgeConfirmTitle": "¿Eliminar definitivamente esta sesión de la papelera?",
+			"trash.purgeConfirmOneDesc": "Esto eliminará definitivamente “{name}”, sus subagentes y sus registros. Esta acción no se puede deshacer.",
+			"trash.purgeConfirmAllTitle": "¿Vaciar la papelera?",
+			"trash.purgeConfirmAllDesc": "Esto eliminará definitivamente las {n} sesiones de la papelera y sus registros. Esta acción no se puede deshacer.",
+			"trash.purgeConfirmAction": "Eliminar para siempre",
+			"trash.missingBadge": "Faltan archivos",
+			"trash.deletedTime": "Eliminado {time}",
+			"trash.subagentCount": "{n} subagente(s)",
+			"autoArchive.title": "Archivar sesiones inactivas automáticamente",
+			"autoArchive.desc": "Archiva automáticamente las sesiones inactivas durante más de estos días (0 desactiva; se omiten favoritas, fijadas y en uso)",
+			"trashRetention.title": "Días de retención de la papelera",
+			"trashRetention.desc": "Elimina definitivamente las sesiones de la papelera tras estos días (0 las conserva para siempre)",
 			"archives.searchWorkspaces": "Buscar nombre o ruta del espacio de trabajo…",
 			"archives.workspacesArchivedTitle": "Espacios de trabajo archivados ({n})",
 			"archives.workspacesArchivedEmpty": "No hay espacios de trabajo archivados.",
@@ -4163,13 +4496,13 @@ export function startArchiveClient(require: HostRequire) {
 			"archives.restoreSuccess": "{n} discussions archivées restaurées.",
 			"archives.restoreBatchFailed": "Impossible de restaurer les discussions archivées : {detail}",
 			"archives.deleteSelectedTitle": "Supprimer les discussions archivées sélectionnées",
-			"archives.deleteSelectedDesc": "Cette action supprime définitivement les {n} discussions archivées sélectionnées, leurs sous-agents (y compris ceux en cours d'exécution) et leurs enregistrements. Les autres discussions ne sont pas affectées. Cette action est irréversible.",
+			"archives.deleteSelectedDesc": "Supprime les {n} discussions archivées sélectionnées, leurs sous-agents (y compris ceux en cours d'exécution) et leurs enregistrements, puis les déplace dans la corbeille. Les autres discussions ne sont pas affectées ; restaurez-les ou supprimez-les définitivement depuis la corbeille.",
 			"archives.deleteSelectedConfirm": "Supprimer les discussions sélectionnées",
 			"archives.deleteProjectTitle": "Supprimer les discussions archivées dans {name}",
-			"archives.deleteProjectDesc": "Cette action supprime définitivement les {n} discussions archivées dans {name}, leurs sous-agents et leurs enregistrements. Le dossier du projet et les discussions non archivées ne sont pas affectés. Cette action est irréversible.",
+			"archives.deleteProjectDesc": "Supprime les {n} discussions archivées dans {name}, leurs sous-agents et leurs enregistrements, puis les déplace dans la corbeille. Le dossier du projet et les discussions non archivées ne sont pas affectés ; restaurez-les ou supprimez-les définitivement depuis la corbeille.",
 			"archives.deleteProjectConfirm": "Supprimer toutes les discussions du projet",
 			"archives.deleteUngroupedTitle": "Supprimer les discussions archivées non groupées",
-			"archives.deleteUngroupedDesc": "Cette action supprime définitivement les {n} discussions archivées non groupées, leurs sous-agents et leurs enregistrements. Les autres projets et discussions non archivées ne sont pas affectés. Cette action est irréversible.",
+			"archives.deleteUngroupedDesc": "Supprime les {n} discussions archivées non groupées, leurs sous-agents et leurs enregistrements, puis les déplace dans la corbeille. Les autres projets et discussions non archivées ne sont pas affectés ; restaurez-les ou supprimez-les définitivement depuis la corbeille.",
 			"archives.deleteUngroupedConfirm": "Supprimer toutes les discussions non groupées",
 			"archives.deleteBatchPending": "Suppression des discussions archivées…",
 			"archives.deleteSuccess": "{n} discussions archivées supprimées.",
@@ -4187,7 +4520,7 @@ export function startArchiveClient(require: HostRequire) {
 			"archives.forkFailed": "Impossible de dupliquer la session : {detail}",
 			"deleteSession.title": "Supprimer la session",
 			"deleteSession.confirmTitle": "Supprimer la session ?",
-			"deleteSession.desc": "Cette action supprime définitivement la session « {name} », ses sous-agents (y compris ceux en cours d'exécution) et tous ses enregistrements (conversation, statistiques, cache). Cette action est irréversible.",
+			"deleteSession.desc": "Supprime la session « {name} », ses sous-agents (y compris ceux en cours d'exécution) et ses enregistrements, puis les déplace dans la corbeille. Vous pouvez les restaurer dans Paramètres → Sessions archivées → Corbeille.",
 			"deleteSession.pending": "Suppression de la session…",
 			"deleteSession.unknown": "Cette session n'existe plus ou a déjà été supprimée.",
 			"deleteSession.failed": "Impossible de supprimer la session : {detail}",
@@ -4209,6 +4542,33 @@ export function startArchiveClient(require: HostRequire) {
 			"hideWorkspace.pending": "Archivage de l'espace de travail…",
 			"hideWorkspace.success": "Espace de travail « {name} » archivé",
 			"archives.tab.workspaces": "Espaces de travail",
+			"archives.tab.trash": "Corbeille",
+			"trash.desc": "Les sessions supprimées sont d'abord déplacées dans la corbeille ; vous pouvez les restaurer ici (avec leur espace de travail, leur archivage, leur épinglage et leurs favoris) ou les supprimer définitivement. Les entrées plus anciennes que la durée de conservation sont nettoyées automatiquement.",
+			"trash.empty": "La corbeille est vide.",
+			"trash.loading": "Chargement de la corbeille…",
+			"trash.restore": "Restaurer",
+			"trash.restoring": "Restauration…",
+			"trash.restoreSkipped": "La session existe déjà ; rien à restaurer.",
+			"trash.restoreSuccess": "{n} session(s) restaurée(s).",
+			"trash.restoreFailed": "Impossible de restaurer la session : {detail}",
+			"trash.purge": "Supprimer définitivement",
+			"trash.purgeAll": "Vider la corbeille",
+			"trash.purgeSuccess": "{n} session(s) supprimée(s) définitivement.",
+			"trash.purgeAllSuccess": "Corbeille vidée ({n} session(s)).",
+			"trash.purgeFailed": "Échec de la suppression définitive : {detail}",
+			"trash.itemFailed": "Échec de l'opération : {detail}",
+			"trash.purgeConfirmTitle": "Supprimer définitivement cette session de la corbeille ?",
+			"trash.purgeConfirmOneDesc": "Cette action supprime définitivement « {name} », ses sous-agents et ses enregistrements. Elle est irréversible.",
+			"trash.purgeConfirmAllTitle": "Vider la corbeille ?",
+			"trash.purgeConfirmAllDesc": "Cette action supprime définitivement les {n} session(s) de la corbeille et leurs enregistrements. Elle est irréversible.",
+			"trash.purgeConfirmAction": "Supprimer définitivement",
+			"trash.missingBadge": "Fichiers manquants",
+			"trash.deletedTime": "Supprimé le {time}",
+			"trash.subagentCount": "{n} sous-agent(s)",
+			"autoArchive.title": "Archivage automatique des sessions inactives",
+			"autoArchive.desc": "Archive automatiquement les sessions inactives depuis plus de ce nombre de jours (0 désactive ; les favoris, épinglées et sessions en cours sont ignorés)",
+			"trashRetention.title": "Durée de conservation de la corbeille (jours)",
+			"trashRetention.desc": "Supprime définitivement les sessions de la corbeille après ce nombre de jours (0 les conserve pour toujours)",
 			"archives.searchWorkspaces": "Rechercher un nom ou un chemin d'espace de travail…",
 			"archives.workspacesArchivedTitle": "Espaces de travail archivés ({n})",
 			"archives.workspacesArchivedEmpty": "Aucun espace de travail archivé pour le moment.",
@@ -4312,13 +4672,13 @@ export function startArchiveClient(require: HostRequire) {
 			"archives.restoreSuccess": "{n} archivierte Chats wiederhergestellt.",
 			"archives.restoreBatchFailed": "Archivierte Chats konnten nicht wiederhergestellt werden: {detail}",
 			"archives.deleteSelectedTitle": "Ausgewählte archivierte Chats löschen",
-			"archives.deleteSelectedDesc": "Dadurch werden die ausgewählten {n} archivierten Chats, ihre Subagenten (einschließlich noch laufender) und ihre Aufzeichnungen dauerhaft gelöscht. Andere Chats sind nicht betroffen. Dies kann nicht rückgängig gemacht werden.",
+			"archives.deleteSelectedDesc": "Löscht die ausgewählten {n} archivierten Chats, ihre Subagenten (einschließlich noch laufender) und ihre Aufzeichnungen und verschiebt sie in den Papierkorb. Andere Chats sind nicht betroffen; im Papierkorb wiederherstellen oder endgültig löschen.",
 			"archives.deleteSelectedConfirm": "Ausgewählte Chats löschen",
 			"archives.deleteProjectTitle": "Archivierte Chats in {name} löschen",
-			"archives.deleteProjectDesc": "Dadurch werden die {n} archivierten Chats in {name}, ihre Subagenten und ihre Aufzeichnungen dauerhaft gelöscht. Das Projektverzeichnis und nicht archivierte Chats sind nicht betroffen. Dies kann nicht rückgängig gemacht werden.",
+			"archives.deleteProjectDesc": "Löscht die {n} archivierten Chats in {name}, ihre Subagenten und ihre Aufzeichnungen und verschiebt sie in den Papierkorb. Das Projektverzeichnis und nicht archivierte Chats sind nicht betroffen; im Papierkorb wiederherstellen oder endgültig löschen.",
 			"archives.deleteProjectConfirm": "Alle Projekt-Chats löschen",
 			"archives.deleteUngroupedTitle": "Ungruppierte archivierte Chats löschen",
-			"archives.deleteUngroupedDesc": "Dadurch werden die {n} ungruppierten archivierten Chats, ihre Subagenten und ihre Aufzeichnungen dauerhaft gelöscht. Andere Projekte und nicht archivierte Chats sind nicht betroffen. Dies kann nicht rückgängig gemacht werden.",
+			"archives.deleteUngroupedDesc": "Löscht die {n} ungruppierten archivierten Chats, ihre Subagenten und ihre Aufzeichnungen und verschiebt sie in den Papierkorb. Andere Projekte und nicht archivierte Chats sind nicht betroffen; im Papierkorb wiederherstellen oder endgültig löschen.",
 			"archives.deleteUngroupedConfirm": "Alle ungruppierten Chats löschen",
 			"archives.deleteBatchPending": "Archivierte Chats werden gelöscht…",
 			"archives.deleteSuccess": "{n} archivierte Chats gelöscht.",
@@ -4336,7 +4696,7 @@ export function startArchiveClient(require: HostRequire) {
 			"archives.forkFailed": "Sitzung konnte nicht verzweigt werden: {detail}",
 			"deleteSession.title": "Sitzung löschen",
 			"deleteSession.confirmTitle": "Sitzung löschen?",
-			"deleteSession.desc": "Dadurch wird die Sitzung „{name}“, ihre Subagenten (einschließlich noch laufender) und alle ihre Aufzeichnungen (Unterhaltung, Statistiken, Cache) dauerhaft gelöscht. Dies kann nicht rückgängig gemacht werden.",
+			"deleteSession.desc": "Löscht die Sitzung „{name}“, ihre Subagenten (einschließlich noch laufender) und ihre Aufzeichnungen und verschiebt sie in den Papierkorb. Wiederherstellen können Sie sie unter Einstellungen → Archivierte Sitzungen → Papierkorb.",
 			"deleteSession.pending": "Sitzung wird gelöscht…",
 			"deleteSession.unknown": "Diese Sitzung existiert nicht mehr oder wurde bereits gelöscht.",
 			"deleteSession.failed": "Sitzung konnte nicht gelöscht werden: {detail}",
@@ -4358,6 +4718,33 @@ export function startArchiveClient(require: HostRequire) {
 			"hideWorkspace.pending": "Arbeitsbereich wird archiviert…",
 			"hideWorkspace.success": "Arbeitsbereich „{name}“ archiviert",
 			"archives.tab.workspaces": "Arbeitsbereiche",
+			"archives.tab.trash": "Papierkorb",
+			"trash.desc": "Gelöschte Sitzungen werden zuerst in den Papierkorb verschoben; hier können Sie sie wiederherstellen (inklusive Arbeitsbereich, Archiv-, Anheft- und Favoritenstatus) oder endgültig löschen. Einträge, die älter als die Aufbewahrungsfrist sind, werden automatisch bereinigt.",
+			"trash.empty": "Der Papierkorb ist leer.",
+			"trash.loading": "Papierkorb wird geladen…",
+			"trash.restore": "Wiederherstellen",
+			"trash.restoring": "Wird wiederhergestellt…",
+			"trash.restoreSkipped": "Die Sitzung existiert bereits; nichts wiederherzustellen.",
+			"trash.restoreSuccess": "{n} Sitzung(en) wiederhergestellt.",
+			"trash.restoreFailed": "Sitzung konnte nicht wiederhergestellt werden: {detail}",
+			"trash.purge": "Endgültig löschen",
+			"trash.purgeAll": "Papierkorb leeren",
+			"trash.purgeSuccess": "{n} Sitzung(en) endgültig gelöscht.",
+			"trash.purgeAllSuccess": "Papierkorb geleert ({n} Sitzung(en)).",
+			"trash.purgeFailed": "Endgültiges Löschen fehlgeschlagen: {detail}",
+			"trash.itemFailed": "Vorgang fehlgeschlagen: {detail}",
+			"trash.purgeConfirmTitle": "Diese Sitzung aus dem Papierkorb endgültig löschen?",
+			"trash.purgeConfirmOneDesc": "Dadurch werden „{name}“, ihre Subagenten und ihre Aufzeichnungen endgültig gelöscht. Dies kann nicht rückgängig gemacht werden.",
+			"trash.purgeConfirmAllTitle": "Papierkorb leeren?",
+			"trash.purgeConfirmAllDesc": "Dadurch werden die {n} Sitzung(en) im Papierkorb und ihre Aufzeichnungen endgültig gelöscht. Dies kann nicht rückgängig gemacht werden.",
+			"trash.purgeConfirmAction": "Endgültig löschen",
+			"trash.missingBadge": "Dateien fehlen",
+			"trash.deletedTime": "Gelöscht am {time}",
+			"trash.subagentCount": "{n} Subagent(en)",
+			"autoArchive.title": "Inaktive Sitzungen automatisch archivieren",
+			"autoArchive.desc": "Archiviert Sitzungen automatisch, die länger als so viele Tage inaktiv sind (0 deaktiviert; Favoriten, angeheftete und genutzte Sitzungen werden übersprungen)",
+			"trashRetention.title": "Aufbewahrungstage im Papierkorb",
+			"trashRetention.desc": "Löscht Sitzungen im Papierkorb nach so vielen Tagen endgültig (0 behält sie dauerhaft)",
 			"archives.searchWorkspaces": "Arbeitsbereichsname oder Pfad suchen…",
 			"archives.workspacesArchivedTitle": "Archivierte Arbeitsbereiche ({n})",
 			"archives.workspacesArchivedEmpty": "Noch keine archivierten Arbeitsbereiche.",
@@ -4461,13 +4848,13 @@ export function startArchiveClient(require: HostRequire) {
 			"archives.restoreSuccess": "{n} conversas arquivadas restauradas.",
 			"archives.restoreBatchFailed": "Não foi possível restaurar as conversas arquivadas: {detail}",
 			"archives.deleteSelectedTitle": "Excluir conversas arquivadas selecionadas",
-			"archives.deleteSelectedDesc": "Isso excluirá permanentemente as {n} conversas arquivadas selecionadas, seus subagentes (incluindo os ainda em execução) e seus registros. Outras conversas não são afetadas. Esta ação não pode ser desfeita.",
+			"archives.deleteSelectedDesc": "Exclui as {n} conversas arquivadas selecionadas, seus subagentes (incluindo os ainda em execução) e seus registros, movendo-os para a lixeira. Outras conversas não são afetadas; restaure ou exclua permanentemente na lixeira.",
 			"archives.deleteSelectedConfirm": "Excluir conversas selecionadas",
 			"archives.deleteProjectTitle": "Excluir conversas arquivadas em {name}",
-			"archives.deleteProjectDesc": "Isso excluirá permanentemente as {n} conversas arquivadas em {name}, seus subagentes e seus registros. O diretório do projeto e as conversas não arquivadas não são afetados. Esta ação não pode ser desfeita.",
+			"archives.deleteProjectDesc": "Exclui as {n} conversas arquivadas em {name}, seus subagentes e seus registros, movendo-os para a lixeira. O diretório do projeto e as conversas não arquivadas não são afetados; restaure ou exclua permanentemente na lixeira.",
 			"archives.deleteProjectConfirm": "Excluir todas as conversas do projeto",
 			"archives.deleteUngroupedTitle": "Excluir conversas arquivadas não agrupadas",
-			"archives.deleteUngroupedDesc": "Isso excluirá permanentemente as {n} conversas arquivadas não agrupadas, seus subagentes e seus registros. Outros projetos e conversas não arquivadas não são afetados. Esta ação não pode ser desfeita.",
+			"archives.deleteUngroupedDesc": "Exclui as {n} conversas arquivadas não agrupadas, seus subagentes e seus registros, movendo-os para a lixeira. Outros projetos e conversas não arquivadas não são afetados; restaure ou exclua permanentemente na lixeira.",
 			"archives.deleteUngroupedConfirm": "Excluir todas as conversas não agrupadas",
 			"archives.deleteBatchPending": "Excluindo conversas arquivadas…",
 			"archives.deleteSuccess": "{n} conversas arquivadas excluídas.",
@@ -4485,7 +4872,7 @@ export function startArchiveClient(require: HostRequire) {
 			"archives.forkFailed": "Não foi possível bifurcar a sessão: {detail}",
 			"deleteSession.title": "Excluir sessão",
 			"deleteSession.confirmTitle": "Excluir sessão?",
-			"deleteSession.desc": "Isso excluirá permanentemente a sessão “{name}”, seus subagentes (incluindo os ainda em execução) e todos os seus registros (conversa, estatísticas, cache). Esta ação não pode ser desfeita.",
+			"deleteSession.desc": "Exclui a sessão “{name}”, seus subagentes (incluindo os ainda em execução) e seus registros, movendo-os para a lixeira. Você pode restaurá-los em Configurações → Sessões arquivadas → Lixeira.",
 			"deleteSession.pending": "Excluindo sessão…",
 			"deleteSession.unknown": "Esta sessão não existe mais ou já foi excluída.",
 			"deleteSession.failed": "Não foi possível excluir a sessão: {detail}",
@@ -4507,6 +4894,33 @@ export function startArchiveClient(require: HostRequire) {
 			"hideWorkspace.pending": "Arquivando espaço de trabalho…",
 			"hideWorkspace.success": "Espaço de trabalho “{name}” arquivado",
 			"archives.tab.workspaces": "Espaços de trabalho",
+			"archives.tab.trash": "Lixeira",
+			"trash.desc": "Sessões excluídas vão primeiro para a lixeira; aqui você pode restaurá-las (com espaço de trabalho, arquivamento, fixação e favoritos) ou excluí-las permanentemente. Itens mais antigos que o período de retenção são limpos automaticamente.",
+			"trash.empty": "A lixeira está vazia.",
+			"trash.loading": "Carregando lixeira…",
+			"trash.restore": "Restaurar",
+			"trash.restoring": "Restaurando…",
+			"trash.restoreSkipped": "A sessão já existe; nada a restaurar.",
+			"trash.restoreSuccess": "{n} sessão(ões) restaurada(s).",
+			"trash.restoreFailed": "Não foi possível restaurar a sessão: {detail}",
+			"trash.purge": "Excluir permanentemente",
+			"trash.purgeAll": "Esvaziar lixeira",
+			"trash.purgeSuccess": "{n} sessão(ões) excluída(s) permanentemente.",
+			"trash.purgeAllSuccess": "Lixeira esvaziada ({n} sessão(ões)).",
+			"trash.purgeFailed": "Não foi possível excluir permanentemente: {detail}",
+			"trash.itemFailed": "Falha na operação: {detail}",
+			"trash.purgeConfirmTitle": "Excluir permanentemente esta sessão da lixeira?",
+			"trash.purgeConfirmOneDesc": "Isso excluirá permanentemente “{name}”, seus subagentes e seus registros. Esta ação não pode ser desfeita.",
+			"trash.purgeConfirmAllTitle": "Esvaziar a lixeira?",
+			"trash.purgeConfirmAllDesc": "Isso excluirá permanentemente as {n} sessão(ões) da lixeira e seus registros. Esta ação não pode ser desfeita.",
+			"trash.purgeConfirmAction": "Excluir permanentemente",
+			"trash.missingBadge": "Arquivos ausentes",
+			"trash.deletedTime": "Excluído em {time}",
+			"trash.subagentCount": "{n} subagente(s)",
+			"autoArchive.title": "Arquivar sessões inativas automaticamente",
+			"autoArchive.desc": "Arquiva automaticamente sessões inativas por mais do que este número de dias (0 desativa; favoritas, fixadas e em uso são ignoradas)",
+			"trashRetention.title": "Dias de retenção da lixeira",
+			"trashRetention.desc": "Exclui permanentemente as sessões da lixeira após este número de dias (0 as mantém para sempre)",
 			"archives.searchWorkspaces": "Pesquisar nome ou caminho do espaço…",
 			"archives.workspacesArchivedTitle": "Espaços de trabalho arquivados ({n})",
 			"archives.workspacesArchivedEmpty": "Nenhum espaço de trabalho arquivado.",
@@ -5069,6 +5483,9 @@ export function startArchiveClient(require: HostRequire) {
             const searchArchivedContent: RegistryCalls["searchArchivedContent"] = input => registryCall("searchArchivedContent", input);
             const searchSessionContent: RegistryCalls["searchSessionContent"] = input => registryCall("searchSessionContent", input);
             const previewArchivedSession: RegistryCalls["previewArchivedSession"] = input => registryCall("previewArchivedSession", input);
+            const trashEntries = () => registryCall("trashEntries");
+            const restoreTrashedSessions = (input: RestoreTrashInput) => registryCall("restoreTrashedSessions", input);
+            const purgeTrashedSessions = (input: PurgeTrashInput) => registryCall("purgeTrashedSessions", input);
             const favoriteSessions = () => registryCall("favoriteSessions");
             const setSessionFavorite: RegistryCalls["setSessionFavorite"] = input => registryCall("setSessionFavorite", input);
             /** 主界面星标与归档面板共用的收藏存储；读写仍然回到上面两个注册表方法。 */
@@ -6524,7 +6941,7 @@ export function startArchiveClient(require: HostRequire) {
 				unarchiveSessions,
 				deleteArchivedSessions,
 				archivedSessionMetadata, openConversation, focusSessionWorkspace, viewState: archiveViewState,
-				favoriteSessions, setSessionFavorite, favoriteSync: favoriteRowStore, archivedWorkspaceSync: archivedWorkspaceStore, diagnoseReattachableWorkspaces, restoreWorkspaceHistory, organizeBatch, diagnoseOrphanSubagents, cleanOrphanSubagents, diagnoseDeletedWorkspaces, cleanDeletedWorkspaces, diagnoseSessionCaches, rebuildSessionCaches, refreshCacheLists, searchSessionContent, searchArchivedContent, previewArchivedSession,
+				favoriteSessions, setSessionFavorite, favoriteSync: favoriteRowStore, archivedWorkspaceSync: archivedWorkspaceStore, diagnoseReattachableWorkspaces, restoreWorkspaceHistory, organizeBatch, diagnoseOrphanSubagents, cleanOrphanSubagents, diagnoseDeletedWorkspaces, cleanDeletedWorkspaces, diagnoseSessionCaches, rebuildSessionCaches, refreshCacheLists, searchSessionContent, searchArchivedContent, previewArchivedSession, trashEntries, restoreTrashedSessions, purgeTrashedSessions, refreshSessionList,
 				t: ctx.locale.bind(NS)
 			});
 

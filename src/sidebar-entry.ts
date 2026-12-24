@@ -5,19 +5,27 @@ import type { ClientContext } from "./client-compat.js";
 import type { Translate } from "./client-types.js";
 import {
   ARCHIVE_MANAGER_SETTINGS_NAMESPACE,
+  AUTO_ARCHIVE_IDLE_DAYS_FIELD,
+  DEFAULT_AUTO_ARCHIVE_IDLE_DAYS,
   DEFAULT_ENTRY_LOCATION,
   DEFAULT_FAVORITE_STAR_MODE,
   DEFAULT_HOVER_ERROR,
+  DEFAULT_TRASH_RETENTION_DAYS,
   ENTRY_LOCATION_FIELD,
   HOVER_ERROR_FIELD,
+  MAX_IDLE_OR_RETENTION_DAYS,
   SIDEBAR_FAVORITE_STAR_FIELD,
+  TRASH_RETENTION_DAYS_FIELD,
+  normalizeAutoArchiveIdleDays,
   normalizeEntryLocation,
   normalizeFavoriteStarMode,
   normalizeHoverError,
+  normalizeTrashRetentionDays,
   type ArchiveManagerSettings,
   type EntryLocation,
   type FavoriteStarMode,
 } from "./plugin-settings.js";
+import { NumberField } from "./plugin-ui.js";
 
 const h = React.createElement;
 
@@ -69,6 +77,12 @@ export function ArchiveBundleConfigCard(props: {
   hoverErrorEnabled?: boolean;
   onHoverErrorChange?: (enabled: boolean) => void;
   hoverErrorDisabled?: boolean;
+  autoArchiveIdleDays?: number;
+  onAutoArchiveIdleDaysChange?: (days: number) => void;
+  autoArchiveDisabled?: boolean;
+  trashRetentionDays?: number;
+  onTrashRetentionDaysChange?: (days: number) => void;
+  trashRetentionDisabled?: boolean;
 }) {
   ensureSidebarEntryStyle();
   const {
@@ -181,6 +195,44 @@ export function ArchiveBundleConfigCard(props: {
     );
   }
 
+  if (typeof props.onAutoArchiveIdleDaysChange === "function") {
+    rows.push(
+      h("div", { key: "auto-archive-idle-days", className: "dsham_bundle_row" },
+        h("div", { className: "dsham_bundle_label_box" },
+          h("span", { className: "dsham_bundle_title" }, t("autoArchive.title")),
+          h("span", { className: "dsham_bundle_desc" }, t("autoArchive.desc"))
+        ),
+        h(NumberField, {
+          min: 0,
+          max: MAX_IDLE_OR_RETENTION_DAYS,
+          value: typeof props.autoArchiveIdleDays === "number" ? props.autoArchiveIdleDays : DEFAULT_AUTO_ARCHIVE_IDLE_DAYS,
+          disabled: props.autoArchiveDisabled ?? disabled,
+          "aria-label": t("autoArchive.title"),
+          onChange: (value: number | null) => props.onAutoArchiveIdleDaysChange?.(value === null ? 0 : value),
+        })
+      )
+    );
+  }
+
+  if (typeof props.onTrashRetentionDaysChange === "function") {
+    rows.push(
+      h("div", { key: "trash-retention-days", className: "dsham_bundle_row" },
+        h("div", { className: "dsham_bundle_label_box" },
+          h("span", { className: "dsham_bundle_title" }, t("trashRetention.title")),
+          h("span", { className: "dsham_bundle_desc" }, t("trashRetention.desc"))
+        ),
+        h(NumberField, {
+          min: 0,
+          max: MAX_IDLE_OR_RETENTION_DAYS,
+          value: typeof props.trashRetentionDays === "number" ? props.trashRetentionDays : DEFAULT_TRASH_RETENTION_DAYS,
+          disabled: props.trashRetentionDisabled ?? disabled,
+          "aria-label": t("trashRetention.title"),
+          onChange: (value: number | null) => props.onTrashRetentionDaysChange?.(value === null ? 0 : value),
+        })
+      )
+    );
+  }
+
   return h(React.Fragment, null, rows);
 }
 
@@ -196,6 +248,10 @@ export function ArchiveBundleConfigCardWrapper(props: {
   setSidebarFavoriteStarMode?: (next: FavoriteStarMode) => Promise<unknown>;
   getHoverErrorEnabled?: () => boolean;
   setHoverError?: (next: boolean) => Promise<unknown>;
+  getAutoArchiveIdleDays?: () => number;
+  setAutoArchiveIdleDays?: (days: number) => Promise<unknown>;
+  getTrashRetentionDays?: () => number;
+  setTrashRetentionDays?: (days: number) => Promise<unknown>;
   isWritable?: () => boolean;
   subscribe: (fn: () => void) => () => void;
 }) {
@@ -208,12 +264,16 @@ export function ArchiveBundleConfigCardWrapper(props: {
   const resolveWritable = (): boolean => (typeof props.isWritable === "function" ? props.isWritable() : true);
   const [sidebarFavoriteStarMode, setSidebarFavoriteStarMode] = React.useState<FavoriteStarMode>(resolveInitialStarMode);
   const [hoverErrorEnabled, setHoverErrorEnabled] = React.useState<boolean>(() => (props.getHoverErrorEnabled ? props.getHoverErrorEnabled() : DEFAULT_HOVER_ERROR));
+  const [autoArchiveIdleDays, setAutoArchiveIdleDays] = React.useState<number>(() => (props.getAutoArchiveIdleDays ? props.getAutoArchiveIdleDays() : DEFAULT_AUTO_ARCHIVE_IDLE_DAYS));
+  const [trashRetentionDays, setTrashRetentionDays] = React.useState<number>(() => (props.getTrashRetentionDays ? props.getTrashRetentionDays() : DEFAULT_TRASH_RETENTION_DAYS));
   const [writable, setWritable] = React.useState<boolean>(resolveWritable);
   const [saveError, setSaveError] = React.useState<string | null>(null);
   const [favoriteStarError, setFavoriteStarError] = React.useState<string | null>(null);
   const [savingLocation, setSavingLocation] = React.useState(false);
   const [savingFavoriteStar, setSavingFavoriteStar] = React.useState(false);
   const [savingHoverError, setSavingHoverError] = React.useState(false);
+  const [savingAutoArchive, setSavingAutoArchive] = React.useState(false);
+  const [savingTrashRetention, setSavingTrashRetention] = React.useState(false);
 
   React.useEffect(() => {
     const syncState = () => {
@@ -225,6 +285,8 @@ export function ArchiveBundleConfigCardWrapper(props: {
         setSidebarFavoriteStarMode(props.getSidebarFavoriteStarEnabled() ? "all" : "none");
       }
       if (props.getHoverErrorEnabled) setHoverErrorEnabled(props.getHoverErrorEnabled());
+      if (props.getAutoArchiveIdleDays) setAutoArchiveIdleDays(props.getAutoArchiveIdleDays());
+      if (props.getTrashRetentionDays) setTrashRetentionDays(props.getTrashRetentionDays());
     };
     syncState();
     return props.subscribe(syncState);
@@ -270,6 +332,30 @@ export function ArchiveBundleConfigCardWrapper(props: {
     });
   } : undefined;
 
+  const onAutoArchiveIdleDaysChange = props.setAutoArchiveIdleDays ? (next: number) => {
+    const normalized = normalizeAutoArchiveIdleDays(Math.max(0, Math.min(MAX_IDLE_OR_RETENTION_DAYS, Math.round(next))));
+    setSavingAutoArchive(true);
+    setAutoArchiveIdleDays(normalized);
+    props.setAutoArchiveIdleDays!(normalized).catch((err) => {
+      console.error("archive-manager: setAutoArchiveIdleDays failed:", err);
+      setAutoArchiveIdleDays(props.getAutoArchiveIdleDays ? props.getAutoArchiveIdleDays() : DEFAULT_AUTO_ARCHIVE_IDLE_DAYS);
+    }).finally(() => {
+      setSavingAutoArchive(false);
+    });
+  } : undefined;
+
+  const onTrashRetentionDaysChange = props.setTrashRetentionDays ? (next: number) => {
+    const normalized = normalizeTrashRetentionDays(Math.max(0, Math.min(MAX_IDLE_OR_RETENTION_DAYS, Math.round(next))));
+    setSavingTrashRetention(true);
+    setTrashRetentionDays(normalized);
+    props.setTrashRetentionDays!(normalized).catch((err) => {
+      console.error("archive-manager: setTrashRetentionDays failed:", err);
+      setTrashRetentionDays(props.getTrashRetentionDays ? props.getTrashRetentionDays() : DEFAULT_TRASH_RETENTION_DAYS);
+    }).finally(() => {
+      setSavingTrashRetention(false);
+    });
+  } : undefined;
+
   return h(ArchiveBundleConfigCard, {
     t: props.t,
     location,
@@ -285,6 +371,12 @@ export function ArchiveBundleConfigCardWrapper(props: {
     hoverErrorEnabled,
     onHoverErrorChange,
     hoverErrorDisabled: savingHoverError || !writable,
+    autoArchiveIdleDays,
+    onAutoArchiveIdleDaysChange,
+    autoArchiveDisabled: savingAutoArchive || !writable,
+    trashRetentionDays,
+    onTrashRetentionDaysChange,
+    trashRetentionDisabled: savingTrashRetention || !writable,
   });
 }
 
@@ -312,6 +404,10 @@ export interface SidebarEntryController {
   setSidebarFavoriteStarMode(mode: FavoriteStarMode): Promise<FavoriteStarMode>;
   getHoverErrorEnabled(): boolean;
   setHoverError(next: boolean): Promise<boolean>;
+  getAutoArchiveIdleDays(): number;
+  setAutoArchiveIdleDays(days: number): Promise<number>;
+  getTrashRetentionDays(): number;
+  setTrashRetentionDays(days: number): Promise<number>;
   destroy(): void;
 }
 
@@ -334,6 +430,10 @@ export function setupSidebarEntry(
       setSidebarFavoriteStarMode: async () => DEFAULT_FAVORITE_STAR_MODE,
       getHoverErrorEnabled: () => DEFAULT_HOVER_ERROR,
       setHoverError: async () => DEFAULT_HOVER_ERROR,
+      getAutoArchiveIdleDays: () => DEFAULT_AUTO_ARCHIVE_IDLE_DAYS,
+      setAutoArchiveIdleDays: async () => DEFAULT_AUTO_ARCHIVE_IDLE_DAYS,
+      getTrashRetentionDays: () => DEFAULT_TRASH_RETENTION_DAYS,
+      setTrashRetentionDays: async () => DEFAULT_TRASH_RETENTION_DAYS,
       destroy: () => {},
     };
   }
@@ -342,6 +442,8 @@ export function setupSidebarEntry(
   let entryLocation: EntryLocation = DEFAULT_ENTRY_LOCATION;
   let sidebarFavoriteStarMode: FavoriteStarMode = DEFAULT_FAVORITE_STAR_MODE;
   let hoverErrorEnabled = DEFAULT_HOVER_ERROR;
+  let autoArchiveIdleDays = DEFAULT_AUTO_ARCHIVE_IDLE_DAYS;
+  let trashRetentionDays = DEFAULT_TRASH_RETENTION_DAYS;
   let sidebarSupported = false;
   let mainSupported = false;
   let offPanel: (() => void) | null = null;
@@ -469,6 +571,8 @@ export function setupSidebarEntry(
         }
       }
       hoverErrorEnabled = normalizeHoverError((snap.value as { hoverError?: unknown }).hoverError);
+      autoArchiveIdleDays = normalizeAutoArchiveIdleDays((snap.value as { autoArchiveIdleDays?: unknown }).autoArchiveIdleDays);
+      trashRetentionDays = normalizeTrashRetentionDays((snap.value as { trashRetentionDays?: unknown }).trashRetentionDays);
     }
     notify();
   };
@@ -625,6 +729,46 @@ export function setupSidebarEntry(
       throw err;
     }
   };
+  const getAutoArchiveIdleDays = (): number => autoArchiveIdleDays;
+  const setAutoArchiveIdleDays = async (next: number): Promise<number> => {
+    if (destroyed) return autoArchiveIdleDays;
+    const form = requireWritableForm();
+    const previous = autoArchiveIdleDays;
+    const normalized = normalizeAutoArchiveIdleDays(next);
+    autoArchiveIdleDays = normalized;
+    notify();
+    try {
+      const accepted = await form.set(AUTO_ARCHIVE_IDLE_DAYS_FIELD as never, normalized as never);
+      if (!accepted) throw new Error("archive-manager: host rejected autoArchiveIdleDays update");
+      return autoArchiveIdleDays;
+    } catch (err) {
+      if (!destroyed) {
+        autoArchiveIdleDays = previous;
+        notify();
+      }
+      throw err;
+    }
+  };
+  const getTrashRetentionDays = (): number => trashRetentionDays;
+  const setTrashRetentionDays = async (next: number): Promise<number> => {
+    if (destroyed) return trashRetentionDays;
+    const form = requireWritableForm();
+    const previous = trashRetentionDays;
+    const normalized = normalizeTrashRetentionDays(next);
+    trashRetentionDays = normalized;
+    notify();
+    try {
+      const accepted = await form.set(TRASH_RETENTION_DAYS_FIELD as never, normalized as never);
+      if (!accepted) throw new Error("archive-manager: host rejected trashRetentionDays update");
+      return trashRetentionDays;
+    } catch (err) {
+      if (!destroyed) {
+        trashRetentionDays = previous;
+        notify();
+      }
+      throw err;
+    }
+  };
 
   const safeGetConfigForms = (): ConfigForms | undefined => {
     if (options.configForms) return options.configForms;
@@ -719,6 +863,10 @@ export function setupSidebarEntry(
         setSidebarFavoriteStarMode: setSidebarFavoriteStarMode,
         getHoverErrorEnabled: getHoverErrorEnabled,
         setHoverError: setHoverError,
+        getAutoArchiveIdleDays: getAutoArchiveIdleDays,
+        setAutoArchiveIdleDays: setAutoArchiveIdleDays,
+        getTrashRetentionDays: getTrashRetentionDays,
+        setTrashRetentionDays: setTrashRetentionDays,
         isWritable: () => isFormWritable(),
         subscribe: (fn) => {
           listeners.add(fn);
@@ -741,6 +889,10 @@ export function setupSidebarEntry(
     setSidebarFavoriteStarMode,
     getHoverErrorEnabled: getHoverErrorEnabled,
     setHoverError: setHoverError,
+    getAutoArchiveIdleDays: getAutoArchiveIdleDays,
+    setAutoArchiveIdleDays: setAutoArchiveIdleDays,
+    getTrashRetentionDays: getTrashRetentionDays,
+    setTrashRetentionDays: setTrashRetentionDays,
     destroy: () => {
       if (destroyed) return;
       destroyed = true;
