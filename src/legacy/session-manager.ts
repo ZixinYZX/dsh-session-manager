@@ -231,6 +231,24 @@ class ProjectDirectoryAccess {
     return owners.length === 1 ? owners[0] : undefined;
   }
 
+  /**
+   * Extra source folders of the project owning an Agent's Session, for the host's `@file` completion.
+   * Only accounted local Sessions of an idle project qualify, mirroring {@link reconcile}'s grant rules.
+   */
+  async extraDirectories(agent) {
+    const session = agent?.session;
+    if (session === undefined || session === null || !this.supported()) return [];
+    try {
+      if (this.ctx.get("workingDirectory").host(session) !== undefined) return [];
+      const workspace = this.ownerOf(session);
+      if (workspace === undefined || this.editing.has(workspace.id)) return [];
+      const record = (await this.table()).get(workspace.id);
+      return Array.isArray(record) ? [...record] : [];
+    } catch (_error) {
+      return [];
+    }
+  }
+
   async reconcile(agent, signal) {
     if (!this.supported() || signal?.aborted) return;
     const session = agent.session;

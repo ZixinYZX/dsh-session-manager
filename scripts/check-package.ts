@@ -27,6 +27,7 @@ const required = [
   "lib/idle-auto-archive.js",
   "lib/session-move.js",
   "lib/session-lifecycle.js",
+  "lib/project-file-references.js",
   "lib/legacy/session-manager.js",
   "LICENSE",
   "README.md",

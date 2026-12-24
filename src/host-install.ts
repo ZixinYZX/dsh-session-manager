@@ -5,6 +5,8 @@ import { sessionMenuStatusProjection, SessionManagerService } from "./legacy/ses
 import { installAutoMaintenance } from "./idle-auto-archive.js";
 import type { MaintenanceTarget } from "./idle-auto-archive.js";
 import { normalizeAutoArchiveIdleDays, normalizeTrashRetentionDays } from "./plugin-settings.js";
+import { installProjectFileReferences } from "./project-file-references.js";
+import type { ProjectDirectoryAccessLike, ProjectFileReferenceContext } from "./project-file-references.js";
 
 /**
  * 根宿主安装入口。官方 workspace 与 sessionProjectionCache 保持原样，
@@ -38,6 +40,7 @@ async function apply(ctx: Context, options?: HostInstallOptions) {
 	let unbindRemote = () => {};
 	let uninstallLifecycle = () => {};
 	let disposeMaintenance = () => {};
+	let uninstallProjectFiles = () => {};
 
 	// Session status projection (last turn outcome) for the sidebar hover card, plus the
 	// `sessionManager` Remote service (project directory access / hostPlatform). Both are looked up through
@@ -57,6 +60,23 @@ async function apply(ctx: Context, options?: HostInstallOptions) {
 				uninstallLifecycle();
 			};
 		});
+		// 多文件夹项目的其它源文件夹也要出现在 @文件 补全里：等宿主 fileReferences 与项目目录授权就绪后包装 list。
+		ctx.inject(["sessionManager", "fileReferences"], (scope) => {
+			const sessionManager = (scope as unknown as { get?: (name: string) => unknown }).get?.("sessionManager") as
+				| { projectAccess?: Partial<ProjectDirectoryAccessLike> }
+				| undefined;
+			const projectAccess = sessionManager?.projectAccess;
+			if (projectAccess === undefined || typeof projectAccess.extraDirectories !== "function") return () => {};
+			const uninstall = installProjectFileReferences(
+				scope as unknown as ProjectFileReferenceContext,
+				projectAccess as ProjectDirectoryAccessLike,
+			);
+			uninstallProjectFiles = uninstall;
+			return () => {
+				if (uninstallProjectFiles === uninstall) uninstallProjectFiles = () => {};
+				uninstall();
+			};
+		});
 	} else if (ctx.get?.("agents") || (ctx as unknown as { agents?: unknown }).agents) {
 		uninstallLifecycle = installSessionLifecycle(ctx as unknown as { agents?: unknown });
 	}
@@ -66,12 +86,16 @@ async function apply(ctx: Context, options?: HostInstallOptions) {
 			disposeMaintenance();
 		} finally {
 			try {
-				unbindRemote();
+				uninstallProjectFiles();
 			} finally {
 				try {
-					uninstallLifecycle();
+					unbindRemote();
 				} finally {
-					uninstallWorkspace();
+					try {
+						uninstallLifecycle();
+					} finally {
+						uninstallWorkspace();
+					}
 				}
 			}
 		}

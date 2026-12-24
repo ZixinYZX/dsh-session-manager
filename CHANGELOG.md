@@ -1,5 +1,11 @@
 # Changelog
 
+## [1.1.1] - 2026-12-24
+
+### Bug Fixes
+
+- **`@file` completion covers other source folders of multi-folder projects**: wraps the Host `fileReferences.list` so non-primary project folders join `@` search as absolute-path candidates (fuzzy matching plus relative and absolute directory drill-down), keeping the Host's own candidates and order intact; extra-folder indexes refresh after tool results and the Host method is restored when the plugin unloads.
+
 ## [1.1.0] - 2026-12-24
 
 ### Features

@@ -15,6 +15,7 @@
 ### Projects & sidebar
 
 - **Edit project…** (workspace context menu): add several source folders to one project, pick any of them as the primary folder (switching the primary recreates the project and keeps grants), add/remove folders with project write access; rename, remove the project or keep it local.
+- **Multi-folder @file completion**: other source folders of a project also feed the composer's `@file` search (fuzzy matching and directory drill-down), and picked candidates are referenced by absolute path.
 - **Source-folder shortcuts** (workspace menu): other source folders of a multi-folder project can be revealed in the file manager or turned into their own project with a fresh session.
 - **Relink ungrouped sessions**: a button on the 「未分组」 row moves stranded sessions back to a project or folder (detaches from the old workspace and rewrites the session header).
 - **Session hover card**: adds the working directory and the last-turn error row (copy the full message in one click); toggled by `hoverError`.
