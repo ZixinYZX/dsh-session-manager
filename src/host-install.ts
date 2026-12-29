@@ -5,13 +5,14 @@ import { sessionMenuStatusProjection, SessionManagerService } from "./legacy/ses
 import { installAutoMaintenance } from "./idle-auto-archive.js";
 import type { MaintenanceTarget } from "./idle-auto-archive.js";
 import { normalizeAutoArchiveIdleDays, normalizeTrashRetentionDays } from "./plugin-settings.js";
-import { installProjectFileReferences } from "./project-file-references.js";
-import type { ProjectDirectoryAccessLike, ProjectFileReferenceContext } from "./project-file-references.js";
+import { installProjectFileReferences, WorkspaceDirectories } from "./project-file-references.js";
+import type { ProjectFileReferenceContext, WorkspaceDirectoriesContext } from "./project-file-references.js";
 
 /**
  * 根宿主安装入口。官方 workspace 与 sessionProjectionCache 保持原样，
  * 归档能力装在官方 workspace 实例上；本服务停用时卸下，workspaceController 仍能创建工作区。
- * 项目目录授权、悬浮卡状态投影与 hostPlatform 走独立的 `sessionManager` 服务。
+ * 悬浮卡状态投影与 hostPlatform 走独立的 `sessionManager` 服务；
+ * 多文件夹项目的 @文件 补全与源文件夹入口读取原生工作区环境（DSH 0.4.0+）。
  */
 const inject = ["workspaceRegistry", "sessionPersistence", "typert", "sessionProjections"];
 
@@ -37,6 +38,7 @@ function readSettingValue(value: unknown): unknown {
 async function apply(ctx: Context, options?: HostInstallOptions) {
 	const registry = ctx.workspaceRegistry;
 	const uninstallWorkspace = installArchiveWorkspace(registry);
+	const projectDirectories = new WorkspaceDirectories(ctx as unknown as WorkspaceDirectoriesContext);
 	let unbindRemote = () => {};
 	let uninstallLifecycle = () => {};
 	let disposeMaintenance = () => {};
@@ -60,16 +62,12 @@ async function apply(ctx: Context, options?: HostInstallOptions) {
 				uninstallLifecycle();
 			};
 		});
-		// 多文件夹项目的其它源文件夹也要出现在 @文件 补全里：等宿主 fileReferences 与项目目录授权就绪后包装 list。
-		ctx.inject(["sessionManager", "fileReferences"], (scope) => {
-			const sessionManager = (scope as unknown as { get?: (name: string) => unknown }).get?.("sessionManager") as
-				| { projectAccess?: Partial<ProjectDirectoryAccessLike> }
-				| undefined;
-			const projectAccess = sessionManager?.projectAccess;
-			if (projectAccess === undefined || typeof projectAccess.extraDirectories !== "function") return () => {};
+		// 多文件夹项目的其它源文件夹也要出现在 @文件 补全里：等宿主 fileReferences 就绪后包装 list，
+		// 额外目录改从原生工作区环境的 resources 读取（按 workspace.defaultEnvironmentId）。
+		ctx.inject(["fileReferences"], (scope) => {
 			const uninstall = installProjectFileReferences(
 				scope as unknown as ProjectFileReferenceContext,
-				projectAccess as ProjectDirectoryAccessLike,
+				projectDirectories,
 			);
 			uninstallProjectFiles = uninstall;
 			return () => {

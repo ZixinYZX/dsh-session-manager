@@ -5,7 +5,8 @@ import z from "@deepseek-ai/schemastery";
 /**
  * dsh-session-manager 根宿主入口。
  *
- * 发布包是单个 DSH 插件：项目目录授权 / 悬浮卡状态投影 / hostPlatform 走 sessionManager 服务，
+ * 发布包是单个 DSH 插件：悬浮卡状态投影 / hostPlatform 走 sessionManager 服务，
+ * 多文件夹项目的 @文件 补全与源文件夹入口读取原生工作区环境（DSH 0.4.0+），
  * 归档、恢复、收藏、搜索、跨工作区移动与永久删除由安装在官方 workspace 实例上的归档能力提供。
  * 浏览器端由 package.json 的 `dsh.client` 声明发现，对应同一个插件入口。
  *

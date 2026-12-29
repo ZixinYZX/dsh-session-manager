@@ -8,11 +8,12 @@ import { Context, Service } from "@deepseek-ai/cordis";
 import {
 	DEFAULT_PROJECT_FILE_EXCLUDED_DIRECTORIES,
 	ExtraFolderSearch,
+	WorkspaceDirectories,
 	installProjectFileReferences,
 	projectFileSearchConfigOf,
 	searchProjectFolders,
+	workspaceResourcePaths,
 } from "../src/project-file-references.ts";
-import { ProjectDirectoryAccess } from "../src/legacy/session-manager.ts";
 
 const signal = () => new AbortController().signal;
 const display = (path) => path.replaceAll("\\", "/");
@@ -322,45 +323,61 @@ test("installProjectFileReferences 在真实 Cordis 上下文里包装 traceable
 	assert.deepEqual(restored, [{ path: "main.ts", kind: "file" }], "停用后应回到宿主原方法");
 });
 
-test("ProjectDirectoryAccess.extraDirectories 只对已入库本地会话返回项目额外文件夹", async () => {
-	const workspaces = [{ id: "w1", path: "/p", title: "p", sessionIds: ["s1"] }];
-	const table = { get: (key) => (key === "w1" ? ["/extra/a", "/extra/b"] : undefined) };
-	const services = {
-		sandboxPolicy: { registerWritableRoot: () => () => {} },
-		storageDomain: { open: async () => ({ table: () => table }) },
-		workingDirectory: { host: (session) => session.host },
-		workspaceRegistry: { list: () => workspaces },
-	};
-	const access = new ProjectDirectoryAccess({
-		get: (name) => services[name],
-		workspaceRegistry: services.workspaceRegistry,
-		on: () => () => {},
-		effect: () => () => {},
-		connect: () => {},
-		logger: { warn() {} },
-	});
+test("WorkspaceDirectories.extraDirectories 从原生工作区环境 resources 读取其它源文件夹", async () => {
+	const tree = await makeProjectTree();
+	try {
+		const main = join(tree.base, "main");
+		await mkdir(main, { recursive: true });
+		const workspaces = [{ id: "w1", path: main, defaultEnvironmentId: "env-1", sessionIds: ["s1"] }];
+		let resourcePaths = [main, tree.alpha, tree.beta];
+		const registry = {
+			list: () => workspaces,
+			environments: {
+				get: (id) => (id === "env-1" ? { resources: resourcePaths.map((path) => ({ kind: "dir", path })) } : undefined),
+			},
+		};
+		const services = {
+			workingDirectory: {
+				host: (session) => session.host,
+				get: (session) => session.cwd ?? main,
+			},
+			workspaceRegistry: registry,
+		};
+		const access = new WorkspaceDirectories({ get: (name) => services[name], workspaceRegistry: registry });
 
-	assert.deepEqual(await access.extraDirectories({ session: { id: "s1" } }), ["/extra/a", "/extra/b"]);
-	assert.deepEqual(await access.extraDirectories({ session: { id: "s1", host: { id: "ssh", cwd: "/x" } } }), [], "远端执行主机的会话不走本地额外目录");
-	assert.deepEqual(await access.extraDirectories({ session: { id: "loose" } }), [], "未归入工作区的会话不扩展");
-	assert.deepEqual(await access.extraDirectories(undefined), []);
+		assert.deepEqual(await access.extraDirectories({ session: { id: "s1" } }), [tree.alpha, tree.beta]);
+		assert.deepEqual(
+			await access.extraDirectories({ session: { id: "s1", cwd: tree.alpha } }),
+			[main, tree.beta],
+			"会话工作目录在其它资源目录时，只排除当前目录",
+		);
 
-	workspaces.push({ id: "w2", path: "/q", title: "q", sessionIds: ["s1"] });
-	assert.deepEqual(await access.extraDirectories({ session: { id: "s1" } }), [], "归属不唯一时不扩展");
-	workspaces.pop();
+		resourcePaths = [main, join(tree.alpha, "docs"), tree.alpha];
+		assert.deepEqual(await access.extraDirectories({ session: { id: "s1" } }), [tree.alpha], "被其它保留目录包含的目录不重复加入");
 
-	access.editing.add("w1");
-	assert.deepEqual(await access.extraDirectories({ session: { id: "s1" } }), [], "项目编辑进行中不读取旧授权");
-	access.editing.delete("w1");
+		assert.deepEqual(await access.extraDirectories({ session: { id: "s1", host: { id: "ssh", cwd: "/x" } } }), [], "远端执行主机的会话不走本地额外目录");
+		assert.deepEqual(await access.extraDirectories({ session: { id: "loose" } }), [], "未归入工作区的会话不扩展");
+		assert.deepEqual(await access.extraDirectories(undefined), []);
 
-	services.storageDomain.open = async () => { throw new Error("gone"); };
-	assert.deepEqual(await access.extraDirectories({ session: { id: "s1" } }), ["/extra/a", "/extra/b"], "已打开的授权表不受后续存储故障影响");
-	const broken = new ProjectDirectoryAccess({
-		get: (name) => services[name],
-		workspaceRegistry: services.workspaceRegistry,
-		on: () => () => {},
-		effect: () => () => {},
-		logger: { warn() {} },
-	});
-	assert.deepEqual(await broken.extraDirectories({ session: { id: "s1" } }), [], "存储不可用时静默退回");
+		workspaces.push({ id: "w2", path: tree.beta, defaultEnvironmentId: "env-2", sessionIds: ["s1"] });
+		assert.deepEqual(await access.extraDirectories({ session: { id: "s1" } }), [], "归属不唯一时不扩展");
+		workspaces.pop();
+
+		resourcePaths = [main, join(tree.base, "missing")];
+		assert.deepEqual(await access.extraDirectories({ session: { id: "s1" } }), [], "已不存在的目录不参与补全");
+
+		assert.deepEqual(
+			workspaceResourcePaths({ requireEnvironmentTable: () => ({ get: (id) => id === "env-1" ? { resources: [{ path: tree.alpha }] } : undefined }) },
+				{ defaultEnvironmentId: "env-1" }),
+			[tree.alpha],
+			"environments.get 不可用时回退到内部环境表",
+		);
+		const legacy = new WorkspaceDirectories({
+			get: () => undefined,
+			workspaceRegistry: { list: () => [{ id: "w1", path: main, sessionIds: ["s1"] }] },
+		});
+		assert.deepEqual(await legacy.extraDirectories({ session: { id: "s1" } }), [], "0.3.x 旧宿主没有环境资源");
+	} finally {
+		await rm(tree.base, { recursive: true, force: true });
+	}
 });

@@ -1,8 +1,8 @@
 // @ts-nocheck
 /**
  * Client half of the features ported from dsh-session-menu:
- * - workspace context menu 「编辑项目…」 (multi-folder project editing + directory authorization),
- *   plus the per-folder shortcuts for extra source folders;
+ * - workspace context menu shortcuts for the other source folders of native multi-folder
+ *   projects (read from `workspaces.environments` by `defaultEnvironmentId`);
  * - 「未分组」relink button + dialog (moves stranded sessions into a project through the
  *   workspaceRegistry.moveSessionToWorkspace Remote);
  * - session hover card extras (working directory + last error row, fed by the host
@@ -594,259 +594,35 @@ function workspaceViews() {
 	return items.filter((item) => item !== null && typeof item === "object" && typeof item.workspaceId === "string");
 }
 
-function findWorkspace(workspaceId) {
-	return workspaceViews().find((item) => item.workspaceId === workspaceId);
-}
-
-let projectEditRequest = null;
-const projectEditListeners = new Set();
-function subscribeProjectEdit(listener) {
-	projectEditListeners.add(listener);
-	return () => { projectEditListeners.delete(listener); };
-}
-function readProjectEdit() {
-	return projectEditRequest;
-}
-function publishProjectEdit() {
-	for (const listener of [...projectEditListeners]) {
-		try { listener(); } catch {}
-	}
-}
-function updateProjectEdit(patch) {
-	if (projectEditRequest === null) return;
-	projectEditRequest = { ...projectEditRequest, ...patch };
-	publishProjectEdit();
-}
-
-function openProjectEdit(seed, t) {
-	const workspace = findWorkspace(seed.workspaceId);
-	const path = workspace?.path ?? seed.path;
-	const title = workspace?.title ?? seed.title;
-	const request = {
-		workspaceId: seed.workspaceId,
-		id: {},
-		name: title,
-		title,
-		paths: path ? [path] : [],
-		primary: path,
-		baselinePaths: [],
-		tickets: [],
-		access: "loading",
-		canAdd: false,
-		picking: false,
-		remove: false,
-		busy: false,
-		error: null
-	};
-	projectEditRequest = request;
-	publishProjectEdit();
-	void loadProjectFolders(request, t);
-}
-
-async function loadProjectFolders(request, t) {
-	const host = getRemote();
-	if (typeof host?.projectDirectoryAccess !== "function") {
-		updateProjectEdit({ access: "unsupported" });
-		return;
-	}
-	const { ok, value } = await callHost(() => host.projectDirectoryAccess(request.workspaceId));
-	if (projectEditRequest?.id !== request.id) return;
-	if (ok && value?.ok === true && Array.isArray(value.paths) && typeof value.canAdd === "boolean") {
-		const paths = value.paths.filter((path) => typeof path === "string" && path !== "");
-		updateProjectEdit({
-			access: "ready",
-			canAdd: value.canAdd,
-			baselinePaths: paths,
-			paths: [...new Set([...request.paths, ...paths])]
-		});
-	} else if (ok && value?.code === "unsupported") {
-		updateProjectEdit({ access: "unsupported" });
-	} else {
-		updateProjectEdit({ access: "failed", error: t("project.accessUnavailable") });
-	}
-}
-
-function closeProjectEdit() {
-	if (projectEditRequest === null) return;
-	projectEditRequest = null;
-	publishProjectEdit();
-}
-
-function projectErrorText(reason) {
-	return reason instanceof Error ? reason.message : String(reason);
-}
-
-async function saveProjectEdit(t) {
-	const request = projectEditRequest;
-	if (request === null || request.busy || request.picking) return;
-	if (request.access !== "ready" && request.access !== "unsupported") return;
-	const name = request.name.trim();
-	if (!request.remove && name === "") {
-		updateProjectEdit({ error: t("project.nameRequired") });
-		return;
-	}
-	if (!request.remove && !request.primary) return;
-	updateProjectEdit({ busy: true, error: null });
-	try {
-		if (request.access === "unsupported") {
-			if (workspacesService === undefined) throw new Error(t("project.unavailable"));
-			if (request.remove) await workspacesService.delete(request.workspaceId);
-			else if (name !== request.title) await workspacesService.rename(request.workspaceId, name);
-		} else {
-			const host = getRemote();
-			if (typeof host?.saveProjectEdit !== "function") throw new Error(t("project.unavailable"));
-			const { ok, value, message } = await callHost(() => host.saveProjectEdit(request.workspaceId, {
-				name,
-				primary: request.primary,
-				paths: request.paths.filter((path) => path !== request.primary),
-				baselinePaths: request.baselinePaths,
-				tickets: request.tickets.filter((item) => request.paths.includes(item.path)).map((item) => item.ticket),
-				remove: request.remove
-			}));
-			if (!ok || value?.ok !== true) throw new Error(message || value?.error || t("project.unavailable"));
-		}
-		if (projectEditRequest?.id === request.id) closeProjectEdit();
-	} catch (reason) {
-		if (projectEditRequest?.id === request.id) updateProjectEdit({ busy: false, error: projectErrorText(reason) });
-	}
-}
-
-async function addProjectFolder(t) {
-	const request = projectEditRequest;
-	const host = getRemote();
-	if (request === null || request.busy || request.picking || request.remove || !request.canAdd ||
-		typeof host?.pickProjectDirectory !== "function") return;
-	updateProjectEdit({ picking: true, error: null });
-	const { ok, value, message } = await callHost(() => host.pickProjectDirectory(request.workspaceId));
-	const current = projectEditRequest;
-	if (current?.id !== request.id) return;
-	if (!ok || value?.ok !== true || (value.path !== null && (typeof value.path !== "string" || typeof value.ticket !== "string"))) {
-		updateProjectEdit({ picking: false, error: message || value?.error || t("project.accessUnavailable") });
-		return;
-	}
-	if (value.path === null) {
-		updateProjectEdit({ picking: false });
-		return;
-	}
-	if (current.paths.includes(value.path)) {
-		updateProjectEdit({ picking: false, error: t("project.folderDuplicate") });
-		return;
-	}
-	updateProjectEdit({
-		picking: false,
-		paths: [...current.paths, value.path],
-		primary: current.primary || value.path,
-		tickets: [...current.tickets.filter((entry) => entry.path !== value.path), { path: value.path, ticket: value.ticket }]
-	});
-}
-
-function ProjectFolderRow({ path, primary, busy, editable, t }) {
-	const parts = path.split(/[\\/]/).filter(Boolean);
-	const name = parts.at(-1) ?? path;
-	return h("div", { className: "dsm-project-folder", "data-primary": primary ? "true" : undefined },
-		h("span", { className: "dsm-project-folder-icon", "aria-hidden": "true" }, h(primitives.IconFolderOpenRegular, { size: 14 })),
-		h("span", { className: "dsm-project-folder-text" }, h("span", { className: "dsm-project-folder-name", title: path }, name)),
-		h("span", { className: "dsm-project-folder-actions" },
-			primary ? h("span", { className: "dsm-project-badge" }, t("project.primary")) : h("button", {
-				type: "button", className: "dsm-project-promote", disabled: busy,
-				onClick: () => updateProjectEdit({ primary: path, error: null })
-			}, t("project.setPrimary")),
-			editable && h("button", {
-				type: "button", className: "dsm-icon-button", disabled: busy,
-				"aria-label": t("project.removeFolder"), title: t("project.removeFolder"),
-				onClick: () => {
-					const current = projectEditRequest;
-					if (current === null) return;
-					const paths = current.paths.filter((entry) => entry !== path);
-					updateProjectEdit({ paths, primary: current.primary === path ? paths[0] ?? "" : current.primary, error: null });
-				}
-			}, h(primitives.IconCloseFillRegular, { size: 12 }))));
-}
-
-function ProjectEditForm({ request, t }) {
-	const busy = request.busy || request.picking;
-	const ready = request.access === "ready" || request.access === "unsupported";
-	const editable = request.access === "ready";
-	const canSave = ready && !busy && (request.remove || (request.name.trim() !== "" && Boolean(request.primary)));
-	const close = () => { if (!request.busy) closeProjectEdit(); };
-	const rows = request.paths.map((path) => h(ProjectFolderRow, {
-		key: path, path, primary: path === request.primary, busy: busy || request.remove, editable, t
-	}));
-	rows.push(h("button", {
-		key: "add", type: "button", className: "dsm-project-add",
-		disabled: busy || request.remove || request.access === "loading" || !request.canAdd,
-		title: t(request.canAdd ? "project.accessAddTitle" : "project.accessUnavailable"),
-		onClick: () => void addProjectFolder(t)
-	}, h(primitives.IconPlusOutlineRegular, { size: 14 }), h("span", null, t("project.accessAdd"))));
-	return h(primitives.Modal, {
-		open: true,
-		onClose: close,
-		closeLabel: t("close"),
-		title: t("project.editTitle"),
-		className: "dsm-project-modal",
-		footer: h(Fragment, null,
-			h(primitives.Button, {
-				variant: "ghost", className: "dsm-project-remove-local", disabled: busy || !ready,
-				"aria-pressed": request.remove,
-				onClick: () => updateProjectEdit({ remove: !request.remove, error: null })
-			}, t(request.remove ? "project.keepLocal" : "project.removeLocal")),
-			h(primitives.Button, { variant: "ghost", disabled: request.busy, onClick: close }, t("project.cancel")),
-			h(primitives.Button, { variant: "primary", disabled: !canSave, onClick: () => void saveProjectEdit(t) },
-				t(request.busy ? "project.saving" : "project.save"))),
-		children: [h("label", { className: "dsm-project-name-field", key: "name" },
-			h("span", { className: "dsm-project-name-icon", "aria-hidden": "true" }, h(primitives.IconFolderOpenRegular, { size: 14 })),
-			h("input", {
-				className: "dsm-project-input", value: request.name, maxLength: 120, spellCheck: false,
-				disabled: busy || request.remove, "aria-label": t("project.name"),
-				onChange: (event) => updateProjectEdit({ name: event.target.value })
-			})), h("div", { className: "dsm-project-field", key: "folders" },
-			h("span", { className: "dsm-project-label" }, t("project.folders")),
-			h("div", { className: "dsm-project-folder-list", "aria-busy": request.access === "loading" }, rows)),
-			request.error !== null && h("div", {
-				className: "dsm-error-text", role: "alert", key: "error"
-			}, t("project.failedWith", { message: request.error }))]
-	});
-}
-
-function ProjectEditDialog({ t }) {
-	const request = react.useSyncExternalStore(subscribeProjectEdit, readProjectEdit, readProjectEdit);
-	if (request === null) return null;
-	return h(ProjectEditForm, { key: request.workspaceId, request, t });
-}
-
-/** Contribute 「编辑项目…」to the official workspace context menu. */
-function installWorkspaceMenu(ctx) {
-	const contextMenus = contextMenuService(ctx);
-	if (typeof contextMenus?.register !== "function") return () => {};
-	const unregister = contextMenus.register({
-		id: "session-manager.workspace.edit",
-		target: "workspace",
-		order: 110,
-		resolve: ({ workspaceId, path, displayTitle }) => [{
-			id: "edit",
-			label: ctx.locale.bind(NS)("project.edit"),
-			icon: { key: "session-manager.edit" },
-			run: () => openProjectEdit({
-				workspaceId,
-				path: typeof path === "string" ? path : "",
-				title: typeof displayTitle === "string" ? displayTitle : ""
-			}, ctx.locale.bind(NS))
-		}]
-	});
-	return () => {
-		try { unregister?.(); } catch {}
-		closeProjectEdit();
-	};
-}
-
-/** Budget for the folder query inside the workspace menu resolution. */
-const FOLDERS_RESOLVE_BUDGET_MS = 800;
-
 function folderBaseName(path) {
 	const parts = String(path).split(/[\\/]/).filter((part) => part !== "");
 	if (parts.length === 0) return String(path);
 	if (parts.length === 1 && /^[A-Za-z]:$/.test(parts[0])) return String(path);
 	return parts[parts.length - 1];
+}
+
+/** Windows 盘符 / UNC 路径比较忽略大小写，统一成 `/` 分隔并去掉末尾分隔符。 */
+function folderKey(path) {
+	const value = String(path).replaceAll("\\", "/").replace(/\/+$/u, "");
+	return /^[A-Za-z]:\//u.test(value) || value.startsWith("//") ? value.toLowerCase() : value;
+}
+
+/** 工作区在原生环境里的目录资源（DSH 0.4.0+）：按 defaultEnvironmentId 查 workspaces.environments。 */
+function workspaceResourceFolders(workspace) {
+	const environments = workspacesService?.environments;
+	const environmentId = workspace?.defaultEnvironmentId;
+	if (typeof environmentId !== "string" || environmentId === "" || typeof environments?.getSnapshot !== "function") return [];
+	let list;
+	try {
+		list = environments.getSnapshot();
+	} catch {
+		return [];
+	}
+	if (!Array.isArray(list)) return [];
+	const environment = list.find((item) => item !== null && typeof item === "object" && item.environmentId === environmentId);
+	const resources = environment?.resources;
+	if (!Array.isArray(resources)) return [];
+	return resources.map((resource) => resource?.path).filter((path) => typeof path === "string" && path !== "");
 }
 
 function sourceFolderLabels(paths) {
@@ -910,20 +686,12 @@ function installWorkspaceFolders(ctx) {
 		id: "session-manager.workspace.folders",
 		target: "workspace",
 		order: 120,
-		observe: () => [ctx.locale, workspacesList].filter((source) => source !== undefined && source !== null),
-		resolve: async ({ workspaceId, path }, signal) => {
-			const host = getRemote();
-			if (typeof host?.projectDirectoryAccess !== "function") return [];
-			let timer;
-			const timeout = new Promise((resolve) => {
-				timer = setTimeout(() => resolve({ ok: false, value: undefined, message: "" }), FOLDERS_RESOLVE_BUDGET_MS);
-			});
-			const call = await Promise.race([callHost(() => host.projectDirectoryAccess(workspaceId)), timeout]);
-			clearTimeout(timer);
-			signal?.throwIfAborted?.();
-			if (!call.ok || call.value?.ok !== true || !Array.isArray(call.value.paths)) return [];
-			const primary = typeof path === "string" ? path : "";
-			const folders = [...new Set(call.value.paths.filter((folder) => typeof folder === "string" && folder !== "" && folder !== primary))];
+		observe: () => [ctx.locale, workspacesList, workspacesService?.environments].filter((source) => source !== undefined && source !== null),
+		resolve: ({ workspaceId, path }) => {
+			const workspace = workspaceViews().find((item) => item.workspaceId === workspaceId);
+			if (workspace === undefined) return [];
+			const primary = folderKey(typeof path === "string" && path !== "" ? path : typeof workspace.path === "string" ? workspace.path : "");
+			const folders = [...new Set(workspaceResourceFolders(workspace).filter((folder) => folderKey(folder) !== primary))];
 			if (folders.length === 0) return [];
 			const t = ctx.locale.bind(NS);
 			const labels = sourceFolderLabels(folders);
@@ -940,9 +708,9 @@ function installWorkspaceFolders(ctx) {
 			}];
 			const known = new Set();
 			for (const workspace of workspaceViews()) {
-				if (typeof workspace.path === "string" && workspace.path !== "") known.add(workspace.path);
+				if (typeof workspace.path === "string" && workspace.path !== "") known.add(folderKey(workspace.path));
 			}
-			const candidates = folders.map((folder, index) => ({ folder, index })).filter((entry) => !known.has(entry.folder));
+			const candidates = folders.map((folder, index) => ({ folder, index })).filter((entry) => !known.has(folderKey(entry.folder)));
 			if (candidates.length > 0) {
 				items.push({
 					id: "new-project",
@@ -1333,10 +1101,7 @@ const SESSION_MANAGER_REMOTE = {
 	// Distinct registry key: the archive contribution already owns package "dsh-session-manager".
 	package: `${PKG}-session-menu`,
 	descriptors: [
-		accessDescriptor("hostPlatform", []),
-		accessDescriptor("projectDirectoryAccess", ["workspaceId"]),
-		accessDescriptor("pickProjectDirectory", ["workspaceId"]),
-		accessDescriptor("saveProjectEdit", ["workspaceId", "edit"])
+		accessDescriptor("hostPlatform", [])
 	]
 };
 
@@ -1406,12 +1171,10 @@ export function installSessionManagerClient(ctx, helpers) {
 		}
 	};
 	registerOverlay("session-manager-bulk-delete", 60, DeleteArchivedDialog);
-	registerOverlay("session-manager-project-edit", 66, ProjectEditDialog);
 	registerOverlay("session-manager-relink", 68, RelinkDialog);
 
 	try {
 		ctx.slots.inject("contextMenu.icon", function* () {
-			yield ctx.slots.register({ name: "contextMenu.icon", key: "session-manager.edit" }, primitives.IconEditOutlineRegular);
 			yield ctx.slots.register({ name: "contextMenu.icon", key: "session-manager.folders" }, primitives.IconFolderOpenRegular);
 			yield ctx.slots.register({ name: "contextMenu.icon", key: "session-manager.newProject" }, primitives.IconPlusOutlineRegular);
 			yield ctx.slots.register({ name: "contextMenu.icon", key: "session-manager.reveal" }, primitives.IconBrowseOutlineRegular);
@@ -1420,7 +1183,6 @@ export function installSessionManagerClient(ctx, helpers) {
 
 	const installContextMenus = (scope) => {
 		const disposers = [
-			installWorkspaceMenu(scope),
 			installWorkspaceFolders(scope),
 			installSessionPathMenu(scope)
 		];

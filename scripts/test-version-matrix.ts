@@ -8,15 +8,8 @@ import { cordisTestDependencies, hasSessionDataSplit, hostTestOverrides } from "
 
 const root = fileURLToPath(new URL("..", import.meta.url));
 const manifest = JSON.parse(await readFile(join(root, "package.json"), "utf8")) as { devDependencies: Record<string, string> };
-// 支持范围里程碑宿主：0.2.2 下界 / 末版、0.3.0-rc.1 至 0.3.0-rc.5、0.4.0-rc.1。
+// 支持范围自 DSH 0.4.0 起：以当前最新宿主 0.4.0-rc.1 为隔离验证基线。
 const profiles = [
-	{ version: "0.2.2-rc.1", cordis: "4.1.0", latest: true },
-	{ version: "0.2.2-rc.5", cordis: "4.1.0", latest: true },
-	{ version: "0.3.0-rc.1", cordis: "4.2.0", latest: true },
-	{ version: "0.3.0-rc.2", cordis: "4.2.0", latest: true },
-	{ version: "0.3.0-rc.3", cordis: "4.2.1", latest: true },
-	{ version: "0.3.0-rc.4", cordis: "4.2.1", latest: true },
-	{ version: "0.3.0-rc.5", cordis: "4.2.1", latest: true },
 	{ version: "0.4.0-rc.1", cordis: "4.3.0", latest: true },
 ];
 const npm = process.platform === "win32" ? process.execPath : "npm";

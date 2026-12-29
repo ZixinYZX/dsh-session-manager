@@ -1,5 +1,13 @@
 # 更新日志
 
+## [1.2.1] - 2026-12-29
+
+### 宿主兼容
+
+- **多文件夹能力改用原生工作区环境**：移除插件自写的「编辑项目…」对话框、目录授权存储域（`session_menu_project_access`）与 `projectDirectoryAccess` / `pickProjectDirectory` / `saveProjectEdit` Remote 方法，多文件夹项目统一由 DSH 0.4.0+ 原生「编辑工作区…」和 `dsh-session-environment` 管理（目录授权、主目录与会话可用目录）。
+- **`@文件` 补全与源文件夹快捷入口改读原生环境资源**：按 `workspace.defaultEnvironmentId` 查询 `workspaceRegistry.environments` 的 `resources`；宿主版本声明同步提升为 `engines.dsh: >=0.4.0-rc.1`（DSH 0.4.0 及以上，当前最新版 `0.4.0-rc.1`）。
+- **侧栏正文补充检索在 0.4.0 自动跳过**：0.4.0 客户端会话服务已移除 `sessions.search`（改为 `searchStream`），插件的侧栏搜索包装自然不生效；原生会话搜索已支持子串与中文匹配。
+
 ## [1.2.0] - 2026-12-29
 
 ### 宿主兼容

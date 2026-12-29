@@ -2,7 +2,7 @@
 
 # DSH Session Manager
 
-**Project and session management for DeepSeek Harness: multi-folder project editing, orphan relinking, hover error card, plus archive search, restore, favorites, cross-workspace move, Trash and idle auto-archive**
+**Project and session management for DeepSeek Harness: @file completion and source-folder shortcuts for native multi-folder projects, orphan relinking, hover error card, plus archive search, restore, favorites, cross-workspace move, Trash and idle auto-archive**
 
 [简体中文](README.md) · [Apache-2.0](LICENSE)
 [![DSH supported through 0.4.0-rc.1](https://img.shields.io/badge/DSH-up%20to%200.4.0--rc.1-2563eb.svg)](#install)
@@ -14,8 +14,7 @@
 
 ### Projects & sidebar
 
-- **Edit project…** (workspace context menu): add several source folders to one project, pick any of them as the primary folder (switching the primary recreates the project and keeps grants), add/remove folders with project write access; rename, remove the project or keep it local.
-- **Multi-folder @file completion**: other source folders of a project also feed the composer's `@file` search (fuzzy matching and directory drill-down), and picked candidates are referenced by absolute path.
+- **Multi-folder @file completion**: other source folders configured through the native 「编辑工作区…」 dialog (DSH 0.4.0+) also feed the composer's `@file` search (fuzzy matching and directory drill-down), and picked candidates are referenced by absolute path.
 - **Source-folder shortcuts** (workspace menu): other source folders of a multi-folder project can be revealed in the file manager or turned into their own project with a fresh session.
 - **Relink ungrouped sessions**: a button on the 「未分组」 row moves stranded sessions back to a project or folder (detaches from the old workspace and rewrites the session header).
 - **Session hover card**: adds the working directory and the last-turn error row (copy the full message in one click); toggled by `hoverError`.
@@ -41,15 +40,14 @@
 
 - **Settings → Archived sessions**: archive management, cleanup and diagnostics.
 - **Sidebar navigation icon** (optional): opens the full archive panel in the main area. Switch 「入口展示位置」(entry location) to both / sidebar / settings on the 「侧边栏 → 插件 → DSH Session Manager」 details page.
-- **Sidebar & context menus**: session row right-click / 「…」 menu offers favorite, move to workspace, copy working directory, reveal in file manager; workspace right-click offers 「编辑项目…」, 「归档工作区」 and the multi-folder shortcuts.
+- **Sidebar & context menus**: session row right-click / 「…」 menu offers favorite, move to workspace, copy working directory, reveal in file manager; workspace right-click offers 「归档工作区」 and the multi-folder shortcuts.
 - **Hover card**: hover a sidebar session row to see the working directory and last error (with a copy button).
 
-### Editing a project
+### Multi-folder projects
 
-1. Right-click a workspace row and choose 「编辑项目…」.
-2. Change the project name; use 「添加文件夹」 to pick another folder through the Host's native directory chooser (this also grants project write access).
-3. On each folder you can set it as the primary folder (recreates the project and keeps existing grants) or remove it; at the bottom you can switch between removing the project and keeping it local.
-4. Save. Other source folders of a multi-folder project show up in the workspace context menu: reveal them in the file manager, or turn one into its own project with a fresh session.
+1. On DSH 0.4.0 and later, use workspace right-click → 「编辑工作区…」 to add several folders (stored natively as the workspace environment's directory resources).
+2. Files under those folders feed the composer's `@file` completion; other source folders also show up in the workspace context menu: reveal them in the file manager, or turn one into its own project with a fresh session.
+3. Directory grants, the main folder and the directories available to sessions are managed by the native workspace environment; this plugin no longer ships its own edit-project dialog.
 
 ### Archiving, restoring and undo
 
@@ -108,8 +106,8 @@ dsh plugin --profile web add github:ZixinYZX/dsh-session-manager
 
 Restart DSH and hard-refresh the browser (`Ctrl+Shift+R`).
 
-- Host range: `engines.dsh: >=0.2.2-rc.1` (no upper bound; development baseline `0.4.0-rc.1`).
-- Verified milestone hosts: `0.2.2-rc.1`, `0.2.2-rc.5`, `0.3.0-rc.1`, `0.3.0-rc.2`, `0.3.0-rc.3`, `0.3.0-rc.4`, `0.3.0-rc.5`, `0.4.0-rc.1`.
+- Host range: `engines.dsh: >=0.4.0-rc.1` (DSH 0.4.0 and above, no upper bound; development baseline `0.4.0-rc.1`; the current DSH latest is `0.4.0-rc.1`, and plain `>=0.4.0` would be rejected by semver).
+- Verified milestone host: `0.4.0-rc.1`.
 
 ## Development
 

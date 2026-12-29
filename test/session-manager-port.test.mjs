@@ -29,15 +29,10 @@ test("sessionMenuStatus 投影：turn/start 复位、turn/end 记录 error 消�
   assert.equal(sessionMenuStatusProjection.wire.view(errored).message, "boom");
 });
 
-test("SessionManagerService 暴露 4 个 Remote 方法：hostPlatform / projectDirectoryAccess / pickProjectDirectory / saveProjectEdit", () => {
+test("SessionManagerService 只暴露 hostPlatform Remote 方法", () => {
   const marker = SessionManagerService.prototype["@deepseek-ai/dsh-typert-protocol/remote-methods"];
   assert.equal(marker.version, 1);
-  assert.deepEqual(marker.methods.map((entry) => entry.method).sort(), [
-    "hostPlatform",
-    "pickProjectDirectory",
-    "projectDirectoryAccess",
-    "saveProjectEdit"
-  ]);
+  assert.deepEqual(marker.methods.map((entry) => entry.method).sort(), ["hostPlatform"]);
   for (const entry of marker.methods) assert.deepEqual(entry.invocation, { kind: "direct" });
   assert.equal(SessionManagerService.prototype.hostPlatform.call({}), process.platform);
 });
@@ -103,7 +98,7 @@ function makeClientContext() {
   };
 }
 
-test("installSessionManagerClient 注册编辑项目 / 重新链接 / 悬浮卡 / 删除按钮 / 会话路径菜单", () => {
+test("installSessionManagerClient 注册重新链接 / 悬浮卡 / 删除按钮 / 源文件夹与会话路径菜单", () => {
   const { ctx, slotRegistrations, menuRegistrations, dispose } = makeClientContext();
   installSessionManagerClient(ctx, {
     showToast: () => {},
@@ -117,28 +112,56 @@ test("installSessionManagerClient 注册编辑项目 / 重新链接 / 悬浮卡 
   const ids = slotRegistrations.map((item) => item.options.id ?? item.options.key).filter(Boolean);
   for (const id of [
     "session-manager-bulk-delete",
-    "session-manager-project-edit",
     "session-manager-relink",
     "session-manager-row-delete",
     "session-manager-hover-info",
-    "session-manager.edit",
     "session-manager.folders",
     "session-manager.newProject",
     "session-manager.reveal"
   ]) {
     assert.ok(ids.includes(id), `缺少注册 id：${id}`);
   }
+  assert.ok(!ids.includes("session-manager-project-edit"), "不再注册自写编辑项目对话框");
+  assert.ok(!ids.includes("session-manager.edit"), "不再注册自写编辑项目图标");
   const menuIds = menuRegistrations.map((item) => item.id).sort();
   assert.deepEqual(menuIds, [
     "session-manager.session-path",
-    "session-manager.workspace.edit",
     "session-manager.workspace.folders"
   ]);
-  const editMenu = menuRegistrations.find((item) => item.id === "session-manager.workspace.edit");
-  const editItems = editMenu.resolve({ workspaceId: "w1", path: "/p", displayTitle: "p" });
-  assert.equal(editItems.length, 1);
-  assert.equal(editItems[0].id, "edit");
-  assert.equal(editItems[0].icon.key, "session-manager.edit");
+  dispose();
+});
+
+test("源文件夹菜单读取原生环境 resources（按 defaultEnvironmentId 对齐）", () => {
+  const { ctx, menuRegistrations, dispose } = makeClientContext();
+  const workspaces = [
+    { workspaceId: "w1", path: "/code/shop", defaultEnvironmentId: "env-1", title: "shop", sessionIds: [] },
+    { workspaceId: "w2", path: "/code/other", defaultEnvironmentId: "env-2", title: "other", sessionIds: [] },
+    { workspaceId: "w3", path: "/code/api", defaultEnvironmentId: "env-3", title: "api", sessionIds: [] }
+  ];
+  const environments = [
+    { environmentId: "env-1", resources: [{ kind: "dir", path: "/code/shop" }, { kind: "dir", path: "/code/api" }, { kind: "dir", path: "/code/docs" }] },
+    { environmentId: "env-2", resources: [{ kind: "dir", path: "/code/other" }, { kind: "dir", path: "/code/docs" }] },
+    { environmentId: "env-3", resources: [{ kind: "dir", path: "/code/api" }] }
+  ];
+  ctx.workspaces = {
+    list: { getSnapshot: () => ({ items: workspaces, archivedSessionIds: [] }), subscribe: () => () => {} },
+    environments: { getSnapshot: () => environments, subscribe: () => () => {} }
+  };
+  installSessionManagerClient(ctx, {
+    showToast: () => {},
+    requestDelete: () => {},
+    deleteArchivedSessions: async () => ({ deletedSessionIds: [], skippedSessionIds: [], failures: [] })
+  });
+  const foldersMenu = menuRegistrations.find((item) => item.id === "session-manager.workspace.folders");
+  assert.equal(typeof foldersMenu.resolve({ workspaceId: "w1", path: "/code/shop" }), "object");
+  const items = foldersMenu.resolve({ workspaceId: "w1", path: "/code/shop" });
+  assert.deepEqual(items.map((item) => item.id), ["folders", "new-project"], "其它源文件夹给出显示与新建项目入口");
+  assert.deepEqual(items[0].children.map((item) => item.label).sort(), ["api", "docs"]);
+  assert.deepEqual(items[1].children.map((item) => item.label), ["docs"], "已作为其它工作区主目录的文件夹不再提供新建项目");
+
+  assert.deepEqual(menuRegistrations.find((item) => item.id === "session-manager.workspace.folders").resolve({ workspaceId: "missing", path: "/x" }), []);
+
+  ctx.workspaces = { list: ctx.workspaces.list };
   dispose();
 });
 
@@ -181,8 +204,8 @@ test("Cordis ctx 防护：类型不向 ctx 写属性，且不直接读取未注�
     requestDelete: () => {},
     deleteArchivedSessions: async () => ({ deletedSessionIds: [], skippedSessionIds: [], failures: [] })
   }));
-  // 直接读 ctx.contextMenus 会被代理拦截抛错；走 ctx.get("contextMenus") 则 3 个原生菜单都应注册成功
-  assert.equal(menuRegistrations.length, 3);
+  // 直接读 ctx.contextMenus 会被代理拦截抛错；走 ctx.get("contextMenus") 则 2 个原生菜单都应注册成功
+  assert.equal(menuRegistrations.length, 2);
 });
 
 test("legacy Remote 贡献使用独立包名，避免与归档贡献的 dsh-session-manager 冲突", async () => {

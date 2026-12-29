@@ -2,9 +2,9 @@
  * 多文件夹项目的 @文件 补全扩展。
  *
  * 官方 `fileReferences` 提供者只在 Agent 的单个工作目录（项目主文件夹）里建索引；
- * 本插件的「编辑项目」只把其它源文件夹登记为沙箱可写根，不改变工作目录，所以那
- * 些文件夹里的文件不会出现在 @ 候选里。这里包装宿主 `fileReferences.list`：项目
- * 还有其它源文件夹时，把它们的候选（绝对路径）并入返回结果，支持全局模糊搜索与
+ * 多文件夹项目里环境的其它目录（DSH 0.4.0 起原生保存在工作区 defaultEnvironmentId
+ * 指向的环境资源里）中的文件不会出现在 @ 候选里。这里包装宿主 `fileReferences.list`：
+ * 项目还有其它源文件夹时，把它们的候选（绝对路径）并入返回结果，支持全局模糊搜索与
  * 绝对路径目录逐层展开，宿主原有候选及其顺序保持不变。
  */
 import { lstat, readdir } from "node:fs/promises";
@@ -44,9 +44,31 @@ export const DEFAULT_PROJECT_FILE_EXCLUDED_DIRECTORIES = [
 	".gradle",
 ] as const;
 
-/** 宿主 `ProjectDirectoryAccess` 上本模块用到的能力。 */
-export interface ProjectDirectoryAccessLike {
+/** 提供多文件夹项目其它源文件夹（原生工作区环境里的额外目录）的接口。 */
+export interface ExtraDirectoriesProvider {
 	extraDirectories(agent: unknown): Promise<readonly string[]>;
+}
+
+/** 宿主 `workspaceRegistry` 上读取原生环境资源用到的能力（DSH 0.4.0+）。 */
+export interface WorkspaceEnvironmentRegistryLike {
+	list?(): readonly unknown[];
+	environments?: {
+		get?(id: string): { resources?: readonly { path?: unknown }[] } | undefined;
+	};
+	requireEnvironmentTable?(): { get?(id: string): { resources?: readonly { path?: unknown }[] } | undefined } | undefined;
+}
+
+/** `WorkspaceDirectories` 用到的宿主 Context 能力。 */
+export interface WorkspaceDirectoriesContext {
+	get?(name: string): unknown;
+	workspaceRegistry?: WorkspaceEnvironmentRegistryLike;
+}
+
+export interface WorkspaceEnvironmentEntityLike {
+	id?: unknown;
+	path?: unknown;
+	defaultEnvironmentId?: unknown;
+	sessionIds?: unknown;
 }
 
 /** 宿主 Context 上本模块用到的能力。 */
@@ -369,6 +391,108 @@ export class ExtraFolderSearch {
 	}
 }
 
+/** 统一成 `/` 分隔的目录比较键：去掉末尾分隔符，Windows 盘符 / UNC 路径忽略大小写。 */
+function directoryKey(path: string): string {
+	let normalized = path.replaceAll("\\", "/").replace(/\/+$/u, "");
+	if (normalized === "") normalized = "/";
+	else if (/^[A-Za-z]:$/u.test(normalized)) normalized = `${normalized}/`;
+	return /^[A-Za-z]:\//u.test(normalized) || normalized.startsWith("//") ? normalized.toLowerCase() : normalized;
+}
+
+/** `candidateKey` 是 `rootKey` 本身或位于其下。 */
+function isSameOrInsideDirectory(rootKey: string, candidateKey: string): boolean {
+	if (rootKey === candidateKey) return true;
+	return candidateKey.startsWith(rootKey.endsWith("/") ? rootKey : `${rootKey}/`);
+}
+
+/**
+ * 读取工作区默认环境的目录资源（DSH 0.4.0+）：按 `workspace.defaultEnvironmentId` 查
+ * `workspaceRegistry.environments.get(id).resources`，回退到内部环境表。
+ * 更早的宿主没有环境模型，返回空数组。
+ */
+export function workspaceResourcePaths(
+	registry: WorkspaceEnvironmentRegistryLike | undefined,
+	workspace: WorkspaceEnvironmentEntityLike | undefined,
+): string[] {
+	const environmentId = workspace?.defaultEnvironmentId;
+	if (typeof environmentId !== "string" || environmentId === "") return [];
+	let resources: readonly { path?: unknown }[] | undefined;
+	try {
+		resources = registry?.environments?.get?.(environmentId)?.resources;
+	} catch {
+		resources = undefined;
+	}
+	if (!Array.isArray(resources)) {
+		try {
+			resources = registry?.requireEnvironmentTable?.()?.get?.(environmentId)?.resources;
+		} catch {
+			resources = undefined;
+		}
+	}
+	if (!Array.isArray(resources)) return [];
+	const paths: string[] = [];
+	for (const resource of resources) {
+		const path = resource?.path;
+		if (typeof path === "string" && path.length > 0 && !paths.includes(path)) paths.push(path);
+	}
+	return paths;
+}
+
+/**
+ * 为本地工作区会话提供原生环境里的其它源文件夹（@文件补全用）。
+ * 只对归属唯一工作区的本地会话生效；排除会话当前工作目录及其子目录（宿主索引已覆盖）
+ * 和被其它保留目录包含的目录，并跳过已不存在的目录。
+ */
+export class WorkspaceDirectories implements ExtraDirectoriesProvider {
+	constructor(private readonly ctx: WorkspaceDirectoriesContext) {}
+
+	async extraDirectories(agent: unknown): Promise<readonly string[]> {
+		const session = (agent as { session?: { id?: unknown } } | null | undefined)?.session;
+		if (session === null || session === undefined || typeof session.id !== "string") return [];
+		const registry = (this.ctx.workspaceRegistry ?? this.ctx.get?.("workspaceRegistry")) as WorkspaceEnvironmentRegistryLike | undefined;
+		if (registry === undefined || typeof registry.list !== "function") return [];
+		const workingDirectory = this.ctx.get?.("workingDirectory") as
+			| { host?(session: unknown): unknown; get?(session: unknown): unknown }
+			| undefined;
+		try {
+			if (typeof workingDirectory?.host === "function" && workingDirectory.host(session) !== undefined) return [];
+		} catch {
+			return [];
+		}
+		const owners = (registry.list() as unknown[]).filter((workspace) => {
+			const entity = workspace as WorkspaceEnvironmentEntityLike;
+			return Array.isArray(entity.sessionIds) && entity.sessionIds.includes(session.id);
+		}) as WorkspaceEnvironmentEntityLike[];
+		if (owners.length !== 1) return [];
+		let cwd: string | undefined;
+		try {
+			const value = workingDirectory?.get?.(session);
+			if (typeof value === "string" && value.length > 0) cwd = value;
+		} catch {
+			cwd = undefined;
+		}
+		const resources = workspaceResourcePaths(registry, owners[0]);
+		// 取不到会话工作目录时按主目录（环境第一项）兜底，避免把主目录本身当成额外根。
+		const cwdKey = cwd !== undefined
+			? directoryKey(cwd)
+			: resources.length > 0 ? directoryKey(resources[0]!) : undefined;
+		const candidates = resources.filter((path) => cwdKey === undefined || !isSameOrInsideDirectory(cwdKey, directoryKey(path)));
+		const kept = candidates.filter((path, index) =>
+			!candidates.some((other, otherIndex) =>
+				otherIndex !== index && isSameOrInsideDirectory(directoryKey(other), directoryKey(path))));
+		const existing: string[] = [];
+		for (const path of kept) {
+			try {
+				const info = await lstat(path);
+				if (!info.isSymbolicLink() && info.isDirectory()) existing.push(path);
+			} catch {
+				// 环境里仍记录但已不存在的目录不参与补全。
+			}
+		}
+		return existing;
+	}
+}
+
 /** 从宿主 `fileReferences` 服务上读取索引配置；字段缺失或形状不符时退回官方默认值。 */
 export function projectFileSearchConfigOf(service: unknown): ProjectFileSearchConfig {
 	const config = (service as {
@@ -454,7 +578,7 @@ function unwrapService<T extends object>(service: T): T {
  */
 export function installProjectFileReferences(
 	ctx: ProjectFileReferenceContext,
-	projectAccess: ProjectDirectoryAccessLike,
+	projectDirectories: ExtraDirectoriesProvider,
 ): () => void {
 	const service = ctx.get?.("fileReferences");
 	if (service === null || typeof service !== "object") return () => {};
@@ -486,7 +610,7 @@ export function installProjectFileReferences(
 		if (typeof query !== "string") return base;
 		let extra: ProjectFileReferenceCandidate[];
 		try {
-			const roots = await projectAccess.extraDirectories(agent);
+			const roots = await projectDirectories.extraDirectories(agent);
 			if (roots.length === 0) return base;
 			extra = await searchProjectFolders(roots, query, searches, config, signal);
 		} catch (error) {

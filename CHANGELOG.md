@@ -1,5 +1,13 @@
 # Changelog
 
+## [1.2.1] - 2026-12-29
+
+### Host Compatibility
+
+- **Multi-folder support moves to the native workspace environment**: removes the plugin's own Edit project dialog, the directory-grant storage domain (`session_menu_project_access`) and the `projectDirectoryAccess` / `pickProjectDirectory` / `saveProjectEdit` Remote methods. Multi-folder projects are managed by the native 「编辑工作区…」 dialog and `dsh-session-environment` on DSH 0.4.0+ (directory grants, main folder and the directories available to sessions).
+- **`@file` completion and source-folder shortcuts read native environment resources**: resolve `workspaceRegistry.environments` `resources` by `workspace.defaultEnvironmentId`. The host requirement is raised to `engines.dsh: >=0.4.0-rc.1` (DSH 0.4.0 and above; the current latest host is `0.4.0-rc.1`).
+- **Sidebar content-search supplement is skipped on 0.4.0**: the 0.4.0 client session service no longer exposes `sessions.search` (replaced by `searchStream`), so the plugin's sidebar search wrapper is inert; native session search now matches substrings including CJK text.
+
 ## [1.2.0] - 2026-12-29
 
 ### Host Compatibility
