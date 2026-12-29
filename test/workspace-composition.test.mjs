@@ -117,7 +117,7 @@ test("真实官方导航监听器：显式查看归档不再被清空，切换�
     subagentAddress() {},
     refreshSubagents() {}
   };
-  const workspaces = { list: observable({ phase: "ready", items: [], archivedSessionIds: ["old"] }) };
+  const workspaces = { list: observable({ phase: "ready", items: [], archivedSessionIds: ["old"] }), environments: observable([]) };
   root.provide("sessions", sessions); root.provide("workspaces", workspaces);
   root.provide("remote", {});
   root.provide("remote.directoryPicker", {}); root.provide("connection", {}); root.provide("typert", {});
@@ -194,7 +194,7 @@ for (const archiveFirst of [false, true]) test(`官方选择器和导航保持�
 		subagentAddress() {},
 		refreshSubagents() {}
 	});
-	root.provide("workspaces", { list: source({ phase: "ready", items: [{ workspaceId: "w1", path: "C:\\project", sessionIds: [] }], archivedSessionIds: [] }) });
+	root.provide("workspaces", { list: source({ phase: "ready", items: [{ workspaceId: "w1", defaultEnvironmentId: "env-w1", path: "C:\\project", sessionIds: [] }], archivedSessionIds: [] }), environments: source([{ environmentId: "env-w1", resources: [{ kind: "dir", path: "C:\\project" }] }]) });
 	root.provide("remote", { $mount: async () => () => {} });
 	root.provide("remote.directoryPicker", {});
 	root.provide("connection", {});

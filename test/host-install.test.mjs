@@ -260,11 +260,12 @@ test("远程注册失败回滚已安装的工作区与缓存扩展", async () =>
 	const host = await mountOfficialHost();
 	const table = host.cache.table;
 	const path = host.registry.host.sessionPath;
+	const officialDeleteSession = host.registry.deleteSession;
 	host.ctx.typert.register = () => { throw new Error("register failed"); };
 	await assert.rejects(apply(host.ctx), /register failed/);
 	assert.equal(host.cache.table, table);
 	assert.equal(host.cache.delete, undefined);
-	assert.equal(host.registry.deleteSession, undefined);
+	assert.equal(host.registry.deleteSession, officialDeleteSession);
 	assert.equal(host.registry.host.sessionPath, path);
 	assert.equal(Reflect.get(host.registry, "typertRemote"), undefined);
 });
@@ -272,12 +273,13 @@ test("远程注册失败回滚已安装的工作区与缓存扩展", async () =>
 test("远程解绑失败也必须恢复工作区和缓存扩展", async () => {
 	const host = await mountOfficialHost();
 	const table = host.cache.table;
+	const officialDeleteSession = host.registry.deleteSession;
 	host.ctx.typert.register = () => () => { throw new Error("unbind failed"); };
 	const dispose = await apply(host.ctx);
 	await assert.rejects(dispose(), /unbind failed/);
 	assert.equal(host.cache.table, table);
 	assert.equal(host.cache.delete, undefined);
-	assert.equal(host.registry.deleteSession, undefined);
+	assert.equal(host.registry.deleteSession, officialDeleteSession);
 	assert.equal(Reflect.get(host.registry, "typertRemote"), undefined);
 });
 

@@ -10,30 +10,34 @@ import { apply, inject } from "../lib/host-install.js";
 import { ArchiveWorkspaceRegistry, installArchiveWorkspace } from "../src/workspace.ts";
 
 function domain() {
-	const records = new Map();
+	// 0.4.0 起工作区在独立 environments 表保存目录资源，两张表不能共用同一份 Map。
+	const makeTable = () => {
+		const records = new Map();
+		return {
+			get size() { return records.size; },
+			get: (id) => records.get(id),
+			has: (id) => records.has(id),
+			entries: () => records.entries(),
+			keys: () => records.keys(),
+			values: () => records.values(),
+			put: async (id, value) => { records.set(id, value); },
+			delete: async (id) => records.delete(id),
+			update: async (id, change) => {
+				const next = change(records.get(id));
+				records.set(id, next);
+				return next;
+			},
+		};
+	};
+	const tables = { workspaces: makeTable(), environments: makeTable() };
 	const state = {
 		initialized: true,
 		workspaceIds: [],
 		archivedSessionIds: [],
 		pinnedSessionIds: [],
 	};
-	const table = {
-		get size() { return records.size; },
-		get: (id) => records.get(id),
-		has: (id) => records.has(id),
-		entries: () => records.entries(),
-		keys: () => records.keys(),
-		values: () => records.values(),
-		put: async (id, value) => { records.set(id, value); },
-		delete: async (id) => records.delete(id),
-		update: async (id, change) => {
-			const next = change(records.get(id));
-			records.set(id, next);
-			return next;
-		},
-	};
 	return {
-		table: () => table,
+		table: (name) => (tables[name] ??= makeTable()),
 		global: { get: () => state, set: async (next) => Object.assign(state, next) },
 		close() {},
 	};
@@ -154,18 +158,20 @@ test("停用安装入口后，官方工作区实例仍能创建目录", async ()
 		const cache = new SessionProjectionCache(ctx, { writeEveryEvents: 200, writeIntervalMs: 5000 });
 		await cache[Service.init]();
 		const officialTable = cache.table;
+		const officialDeleteSession = registry.deleteSession;
 		const created = await registry.create(project);
 		assert.equal(typeof created.id, "string");
-		assert.equal(registry.deleteSession, undefined);
+		assert.equal(registry.deleteSession, officialDeleteSession);
 
 		assert.deepEqual(inject, ["workspaceRegistry", "sessionPersistence", "typert", "sessionProjections"]);
 		const uninstall = await apply(ctx);
 		assert.equal(typeof registry.deleteSession, "function");
+		assert.notEqual(registry.deleteSession, officialDeleteSession);
 		assert.equal(cache.table, officialTable);
 		assert.equal((await registry.create(project)).id, created.id);
 
 		await uninstall();
-		assert.equal(registry.deleteSession, undefined);
+		assert.equal(registry.deleteSession, officialDeleteSession);
 		assert.equal(cache.table, officialTable);
 		assert.equal((await registry.create(project)).id, created.id);
 		assert.equal(opened.some(name => name.startsWith("session_projcache_archive_manager")), false);

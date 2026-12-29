@@ -1,5 +1,13 @@
 # Changelog
 
+## [1.2.0] - 2026-12-29
+
+### Host Compatibility
+
+- **DeepSeek Harness 0.4.0 support**: development and verification baseline upgraded to `0.4.0-rc.1` (Cordis `4.3.0` / Schemastery `3.21.0`); the host range is now `engines.dsh: >=0.2.2-rc.1` with no upper bound, and DSH peer dependencies drop the `<0.4.0-0` ceiling. The compatibility matrix adds `0.4.0-rc.1` while keeping every milestone host from `0.2.2-rc.1` through `0.3.0-rc.5`.
+- **0.4.0 workspace environment model**: workspace records now reference a separate environment record through `defaultEnvironmentId` (the main directory lives in `environments` records at `resources[0].path`). Deleted-workspace diagnosis/cleanup, workspace history restore and cross-workspace session move resolve the main directory from the environment resources while remaining compatible with the legacy `path` field on 0.3.x and earlier hosts.
+- **0.4.0 workspace registry changes**: session index cleanup tolerates the removed directory-index fields; `deleteSession` keeps returning the plugin's trash remote contract and install/uninstall restores the official `deleteSession` method correctly.
+
 ## [1.1.1] - 2026-12-24
 
 ### Bug Fixes

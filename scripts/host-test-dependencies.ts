@@ -48,6 +48,16 @@ export function cordisTestDependencies(cordisVersion: string): Record<string, st
 			"@deepseek-ai/cordis-plugin-loader": "1.2.1",
 			"@deepseek-ai/cordis-plugin-timer": "1.3.1",
 		},
+		// 0.4.0 起 Cordis 升到 4.3.x，Schemastery 3.21.x。
+		"4.3.0": {
+			"@deepseek-ai/cordis": "4.3.0",
+			"@deepseek-ai/schemastery": "3.21.0",
+			"@deepseek-ai/cordis-plugin-group": "1.3.0",
+			"@deepseek-ai/cordis-plugin-hmr": "1.3.0",
+			"@deepseek-ai/cordis-plugin-include": "1.3.0",
+			"@deepseek-ai/cordis-plugin-loader": "1.3.0",
+			"@deepseek-ai/cordis-plugin-timer": "1.4.0",
+		},
 	};
 	const bundle = bundles[cordisVersion];
 	if (!bundle) {
@@ -77,7 +87,7 @@ export function hasSessionDataSplit(version: unknown): boolean {
 }
 
 export function hostTestOverrides(version: string): Record<string, string> {
-	// 里程碑宿主版本：0.2.2 下界 / 末版、0.3.0-rc.1、0.3.0-rc.2、0.3.0-rc.3、0.3.0-rc.4 与 0.3.0-rc.5。
+	// 里程碑宿主版本：0.2.2 下界 / 末版、0.3.0-rc.1 至 rc.5、0.4.0-rc.1。
 	const supported = [
 		"0.2.2-rc.1",
 		"0.2.2-rc.5",
@@ -86,9 +96,11 @@ export function hostTestOverrides(version: string): Record<string, string> {
 		"0.3.0-rc.3",
 		"0.3.0-rc.4",
 		"0.3.0-rc.5",
+		"0.4.0-rc.1",
 	];
 	if (!supported.includes(version)) return {};
 	const split = hasSessionDataSplit(version);
+	const environments = hasWorkspaceEnvironments(version);
 	const names = [
 		"agent", "api-gateway", "brand", "client-connection", "client-locale", "client-store",
 		"client-ui-conversation", "client-ui-primitives", "client-ui-renderer", "client-ui-settings", "client-ui-sidebar", "client-ui-slots", "client-ui-workspace",
@@ -105,7 +117,32 @@ export function hostTestOverrides(version: string): Record<string, string> {
 		"settings", "spill", "spill-local", "storage", "storage-domain", "system-prompt", "timeout", "tool-todo", "tools",
 		"typert-protocol", "typert-registry", "user-approval", "util-crypto", "util-values", "workspace",
 		"compaction-image-offload", "ptc-runtime",
-		"client-shortcuts", "client-product-analytics"
+		"client-shortcuts", "client-product-analytics",
+		...(environments ? [
+			"auxiliary-model", "session-query-sqlite", "session-search", "session-search-sqlite",
+			"session-title-llm", "session-title-first-prompt-llm", "session-title-all-prompts-llm",
+			"session-checkpoint-policy", "session-environment", "session-auto-resume",
+		] : []),
 	];
 	return Object.fromEntries(names.map((name) => [`@deepseek-ai/dsh-${name}`, version]));
+}
+
+/** 0.4.0-alpha.1 起工作区把目录存在独立的环境记录里（defaultEnvironmentId + environments 表），记录不再自带 path。 */
+export function hasWorkspaceEnvironments(version: unknown): boolean {
+	const match = /^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?$/.exec(String(version ?? "").trim());
+	if (!match) return false;
+	const major = Number(match[1]);
+	const minor = Number(match[2]);
+	const patch = Number(match[3]);
+	const pre = match[4];
+	if (major !== 0) return major > 0;
+	if (minor !== 4) return minor > 4;
+	if (patch !== 0) return patch > 0;
+	if (!pre) return true;
+	const [tag, num] = pre.split(".");
+	if (tag === "alpha") {
+		const parsed = Number(num);
+		return Number.isFinite(parsed) ? parsed >= 1 : false;
+	}
+	return true;
 }

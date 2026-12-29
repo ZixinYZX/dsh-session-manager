@@ -20,7 +20,9 @@ export interface SessionMoveResult {
 export interface WorkspaceEntityLike {
 	id: string;
 	title?: string;
-	path: string;
+	path?: string;
+	/** 0.4.0+：默认环境 ID，主目录由注册表 environments.mainDirectory() 解析。 */
+	defaultEnvironmentId?: string;
 	sessionIds: string[];
 	attachSession(sessionId: string): Promise<void>;
 	detachSession(sessionId: string): Promise<void>;
@@ -30,6 +32,10 @@ export interface SessionMoveContext {
 	workspaceRegistry?: {
 		list(): WorkspaceEntityLike[];
 		readSessionHeader?(id: string): Promise<{ id?: string; cwd?: string; origin?: string; version?: number } | undefined>;
+		environments?: {
+			mainDirectory?(id: string): string;
+			get?(id: string): { resources?: readonly { path?: string }[] } | undefined;
+		};
 		sessionPaths?: Map<string, string>;
 		headers?: Map<string, unknown>;
 		invalidSessionPaths?: Map<string, unknown>;
@@ -78,6 +84,28 @@ function normalizePath(p: string | undefined): string | undefined {
 	if (typeof p !== "string" || p.trim() === "") return undefined;
 	const norm = normalize(resolve(p)).replace(/[\\/]+$/, "");
 	return process.platform === "win32" ? norm.toLowerCase() : norm;
+}
+
+/** 解析工作区主目录：0.3.x 及更早读实体上的 path；0.4.0 起从默认环境的资源列表取主目录。 */
+function workspacePathOf(
+	registry: NonNullable<SessionMoveContext["workspaceRegistry"]>,
+	ws: WorkspaceEntityLike,
+): string | undefined {
+	if (typeof ws.path === "string" && ws.path.length > 0) return ws.path;
+	const recordPath = (ws as unknown as { record?: { path?: string } }).record?.path;
+	if (typeof recordPath === "string" && recordPath.length > 0) return recordPath;
+	const environmentId = ws.defaultEnvironmentId;
+	if (typeof environmentId === "string" && environmentId.length > 0) {
+		try {
+			const dir = registry.environments?.mainDirectory?.(environmentId);
+			if (typeof dir === "string" && dir.length > 0) return dir;
+		} catch {}
+		try {
+			const dir = registry.environments?.get?.(environmentId)?.resources?.[0]?.path;
+			if (typeof dir === "string" && dir.length > 0) return dir;
+		} catch {}
+	}
+	return undefined;
 }
 
 function rawWorkspaceSessionIds(ws: WorkspaceEntityLike): readonly string[] {
@@ -244,11 +272,14 @@ export async function moveSessionToWorkspace(
 	if (!registry || typeof registry.list !== "function") {
 		throw new Error("工作区注册表服务不可用");
 	}
-	const targetWorkspace = registry.list().find((w) => w.id === cleanTargetWsId || (w as { workspaceId?: string }).workspaceId === cleanTargetWsId || w.path === cleanTargetWsId);
+	const targetWorkspace = registry.list().find((w) => w.id === cleanTargetWsId || (w as { workspaceId?: string }).workspaceId === cleanTargetWsId || workspacePathOf(registry, w) === cleanTargetWsId);
 	if (!targetWorkspace) {
 		throw new Error(`目标工作区不存在: ${cleanTargetWsId}`);
 	}
-	const targetPath = targetWorkspace.path ?? (targetWorkspace as unknown as { record?: { path?: string } }).record?.path;
+	const targetPath = workspacePathOf(registry, targetWorkspace);
+	if (typeof targetPath !== "string" || targetPath.length === 0) {
+		throw new Error(`目标工作区缺少目录信息: ${cleanTargetWsId}`);
+	}
 
 	// 1. 活跃状态检查
 	const liveSession = ctx.sessions?.get?.(cleanSessionId);
@@ -294,11 +325,11 @@ export async function moveSessionToWorkspace(
 
 	const currentNormalizedCwd = normalizePath(header.cwd);
 	const targetNormalizedCwd = normalizePath(targetPath);
-	const targetNorm = normalizePath(targetWorkspace.path);
+	const targetNorm = normalizePath(targetPath);
 
 	// 提前记录原先包含该会话的工作区列表（必须在预热修改 headers 之前捕获，因为 ws.sessionIds 会根据 candidateMatches(cwd) 动态过滤）
 	const sourceWorkspaces = registry.list().filter((ws) => {
-		const wsNorm = normalizePath(ws.path);
+		const wsNorm = normalizePath(workspacePathOf(registry, ws));
 		const isOther = (ws.id && targetWorkspace.id) ? ws.id !== targetWorkspace.id : wsNorm !== targetNorm;
 		return isOther && rawWorkspaceSessionIds(ws).includes(cleanSessionId);
 	});

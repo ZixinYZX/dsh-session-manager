@@ -29,6 +29,12 @@ import { DomainFacility } from "@deepseek-ai/dsh-storage-domain";
 import { sessionDir } from "@deepseek-ai/dsh-spill-local";
 import { ArchiveWorkspaceRegistry } from "../lib/workspace.js";
 import { collectIdleArchiveCandidates, installAutoMaintenance, runIdleAutoArchiveOnce } from "../lib/idle-auto-archive.js";
+import { hasWorkspaceEnvironments } from "../scripts/host-test-dependencies.ts";
+
+const installedWorkspaceVersion = JSON.parse(
+	readFileSync(new URL("../node_modules/@deepseek-ai/dsh-workspace/package.json", import.meta.url), "utf8"),
+).version;
+const WORKSPACE_ENVIRONMENTS = hasWorkspaceEnvironments(installedWorkspaceVersion);
 
 const SID = (n) =>
 	`session-${String(n).padStart(5, "0")}-0000-0000-0000-000000000000`;
@@ -149,25 +155,41 @@ function buildRoot({
 			{ ...record, path: canonicalOf.get(record.path) ?? record.path },
 		]),
 	);
-	const table = new FakeTable(
-		Object.fromEntries(
-			Object.entries(workspacesCanonical).map(([id, record]) => [
-				id,
-				{
-					createdAt: "2026-01-01T00:00:00.000Z",
-					updatedAt: "2026-01-01T00:00:00.000Z",
-					...record,
-				},
-			]),
-		),
-	);
+	const now = "2026-01-01T00:00:00.000Z";
+	const workspaceEntries = {};
+	const environmentEntries = {};
+	for (const [id, record] of Object.entries(workspacesCanonical)) {
+		if (WORKSPACE_ENVIRONMENTS) {
+			const environmentId = `env-${id}`;
+			workspaceEntries[id] = {
+				title: record.title,
+				defaultEnvironmentId: environmentId,
+				sessionIds: record.sessionIds,
+				createdAt: now,
+				updatedAt: now,
+			};
+			environmentEntries[environmentId] = {
+				resources: [{ kind: "dir", path: record.path }],
+				createdAt: now,
+				updatedAt: now,
+			};
+		} else {
+			workspaceEntries[id] = {
+				createdAt: now,
+				updatedAt: now,
+				...record,
+			};
+		}
+	}
+	const table = new FakeTable(workspaceEntries);
+	const environmentsTable = new FakeTable(environmentEntries);
 	const global = {
 		initialized: true,
 		workspaceIds: Object.keys(workspacesCanonical),
 		archivedSessionIds: [...archived],
 		pinnedSessionIds: [],
 	};
-	const domain = new FakeDomain({ workspaces: table }, global);
+	const domain = new FakeDomain({ workspaces: table, environments: environmentsTable }, global);
 	const persistence = {
 		headers: [...canonicalHeaders],
 		list: async () => persistence.headers.map((header) => ({ header })),
@@ -249,6 +271,7 @@ function buildRoot({
 		ctx,
 		root,
 		table,
+		environmentsTable,
 		domain,
 		global,
 		persistence,
@@ -444,6 +467,12 @@ test("官方改工作区时丢掉没有路径索引的归档成员", async () =>
 	});
 	const registry = await mountWorkspaceRegistry(env);
 	await registry.archiveSession(s1);
+	if (WORKSPACE_ENVIRONMENTS) {
+		// 0.4.0 起工作区记账不再按目录过滤成员，改名不影响记账。
+		await registry.get(A).setTitle("proj-a-renamed");
+		assert.deepEqual(env.table.get(A).sessionIds, [s1, s2]);
+		return;
+	}
 	registry.sessionPaths.delete(s1);
 	await registry.get(A).setTitle("proj-a-renamed");
 	assert.deepEqual(env.table.get(A).sessionIds, [s2]);
@@ -506,7 +535,7 @@ test("running sessions use the host activity gate", async () => {
 		return [{ kind: "turn" }];
 	};
 	env.ctx.parallel = async (name, request) => {
-		if (name === "workspace/session-stop") stopped.push([name, request.sessionId]);
+		if (name === "workspace/session-stop") stopped.push([name, request.sessionId ?? request.sessionIds?.[0]]);
 	};
 	await assert.rejects(
 		registry.archiveSession(s1),
@@ -1508,10 +1537,12 @@ test("批量删除只为级联预取一次存储列举并清除已删索引", as
 			.filter((item) => existsSync(env.located.get(item.id)))
 			.map((header) => ({ header }));
 	};
-	const originalIndex = registry.indexHeader.bind(registry);
-	registry.indexHeader = async (header) => {
+	const indexMethod = typeof registry.indexHeader === "function" ? "indexHeader" : "indexHeaders";
+	const originalIndex = registry[indexMethod].bind(registry);
+	registry[indexMethod] = async (value) => {
+		const header = Array.isArray(value) ? value[0] : value;
 		indexedDuring.push(header.id);
-		return originalIndex(header);
+		return originalIndex(value);
 	};
 
 	const result = await registry.deleteArchivedSessions({ scope: "all" });

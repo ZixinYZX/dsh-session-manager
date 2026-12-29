@@ -5,7 +5,7 @@
 **Project and session management for DeepSeek Harness: multi-folder project editing, orphan relinking, hover error card, plus archive search, restore, favorites, cross-workspace move, Trash and idle auto-archive**
 
 [简体中文](README.md) · [Apache-2.0](LICENSE)
-[![DSH supported through 0.3.0-rc.5](https://img.shields.io/badge/DSH-up%20to%200.3.0--rc.5-2563eb.svg)](#install)
+[![DSH supported through 0.4.0-rc.1](https://img.shields.io/badge/DSH-up%20to%200.4.0--rc.1-2563eb.svg)](#install)
 
 
 </div>
@@ -108,8 +108,8 @@ dsh plugin --profile web add github:ZixinYZX/dsh-session-manager
 
 Restart DSH and hard-refresh the browser (`Ctrl+Shift+R`).
 
-- Host range: `engines.dsh: >=0.2.2-rc.1 <0.4.0-0` (development baseline `0.3.0-rc.5`).
-- Verified milestone hosts: `0.2.2-rc.1`, `0.2.2-rc.5`, `0.3.0-rc.1`, `0.3.0-rc.2`, `0.3.0-rc.3`, `0.3.0-rc.4`, `0.3.0-rc.5`.
+- Host range: `engines.dsh: >=0.2.2-rc.1` (no upper bound; development baseline `0.4.0-rc.1`).
+- Verified milestone hosts: `0.2.2-rc.1`, `0.2.2-rc.5`, `0.3.0-rc.1`, `0.3.0-rc.2`, `0.3.0-rc.3`, `0.3.0-rc.4`, `0.3.0-rc.5`, `0.4.0-rc.1`.
 
 ## Development
 

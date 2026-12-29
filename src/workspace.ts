@@ -6,7 +6,7 @@ import type { CacheDiagnosis, CacheRebuildResult } from "./cache-rebuild-contrac
 import { symbols } from "@deepseek-ai/cordis";
 import type { Domain, DomainGlobalSpec } from "@deepseek-ai/dsh-storage-domain";
 import type { TypertContribution } from "@deepseek-ai/dsh-typert-registry";
-import type { Header, HostContext, PersistenceCompat, SessionDataCompat, WorkspaceConstructor } from "./host-compat.js";
+import type { Header, HostContext, PersistenceCompat, SessionDataCompat, WorkspaceCompat, WorkspaceConstructor, WorkspaceRow } from "./host-compat.js";
 import { record, errorMessage, errorCode } from "./contracts.js";
 import type { Schema } from "./contracts.js";
 import type { TypertGatewayBinding } from "@deepseek-ai/dsh-typert-protocol";
@@ -84,6 +84,36 @@ function isJsonlPersistence(persistence: PersistenceCompat) {
 		persistence.name === "sessionPersistence" ||
 		persistence.constructor?.name === "JsonlSessionPersistence"
 	);
+}
+
+/**
+ * 解析工作区主目录：0.3.x 及更早直接存记录上的 path；
+ * 0.4.0 起工作区记录只存 defaultEnvironmentId，主目录在环境资源的 resources[0].path。
+ */
+function workspaceMainDirectory(registry: object, workspaceId: string): string | undefined {
+	const self = registry as {
+		requireTable?(): { get(id: string): WorkspaceRow | undefined };
+		environments?: { mainDirectory?(id: string): string };
+		requireEnvironmentTable?(): { get(id: string): { resources?: readonly { path?: string }[] } | undefined };
+	};
+	let row: WorkspaceRow | undefined;
+	try {
+		row = self.requireTable?.().get(workspaceId);
+	} catch {
+		row = void 0;
+	}
+	if (row !== void 0 && typeof row.path === "string" && row.path.length > 0) return row.path;
+	const environmentId = row?.defaultEnvironmentId;
+	if (typeof environmentId !== "string" || environmentId.length === 0) return void 0;
+	try {
+		const dir = self.environments?.mainDirectory?.(environmentId);
+		if (typeof dir === "string" && dir.length > 0) return dir;
+	} catch {}
+	try {
+		const dir = self.requireEnvironmentTable?.().get(environmentId)?.resources?.[0]?.path;
+		if (typeof dir === "string" && dir.length > 0) return dir;
+	} catch {}
+	return void 0;
 }
 
 /**
@@ -653,10 +683,12 @@ export function bindArchiveManagerRemote(ctx: Context): () => void {
 		return () => {};
 	}
 }
-type RestorableWorkspaceConstructor = new (ctx: Context) => Omit<InstanceType<WorkspaceConstructor>, "create"> & {
+interface RestorableWorkspaceBase extends Omit<WorkspaceCompat, "create" | "deleteSession"> {
 	unarchiveSession(sessionId: string): Promise<unknown>;
 	create(path: string, title?: string): ReturnType<InstanceType<WorkspaceConstructor>["create"]>;
-};
+	deleteSession(sessionId: string): Promise<{ deleted: boolean }>;
+}
+type RestorableWorkspaceConstructor = new (ctx: Context) => RestorableWorkspaceBase;
 const missingCacheSources = new WeakMap<object, Map<string, string>>();
 function isSessionNotFoundError(error: unknown, sessionId?: string): boolean {
 	if (!error || typeof error !== "object") return false;
@@ -1606,8 +1638,9 @@ var ArchiveWorkspaceRegistry = class extends (WorkspaceRegistry as unknown as Re
 	/** 物理删除成功后移除父类的会话头部和路径索引。 */
 	forgetIndexedSession(sessionId: string) {
 		this.headers.delete(sessionId);
-		this.sessionPaths.delete(sessionId);
-		this.invalidSessionPaths.delete(sessionId);
+		// 0.4.0 起宿主工作区注册表不再维护目录索引。
+		this.sessionPaths?.delete(sessionId);
+		this.invalidSessionPaths?.delete(sessionId);
 	}
 	/** 官方 JSONL 已知布局清理会话专属目录；其他后端只删除定位到的工件。 */
 	async removeTranscriptDirectory(sessionId: string) {
@@ -2204,15 +2237,14 @@ var ArchiveWorkspaceRegistry = class extends (WorkspaceRegistry as unknown as Re
 		const targetCanonicalKey = normalizeKey(canonicalPath);
 
 		const state = this.requireState();
-		const table = this.requireTable();
 		let existingWorkspaceId: string | undefined;
 		for (const workspaceId of state.workspaceIds) {
-			const ws = table.get(workspaceId);
-			if (ws === void 0 || typeof ws.path !== "string" || ws.path.length === 0) continue;
-			const wsLex = normalizeKey(ws.path);
+			const wsPath = workspaceMainDirectory(this, workspaceId);
+			if (wsPath === void 0) continue;
+			const wsLex = normalizeKey(wsPath);
 			let wsCan = wsLex;
 			try {
-				wsCan = normalizeKey(await realpath(ws.path));
+				wsCan = normalizeKey(await realpath(wsPath));
 			} catch {
 				// 保留词法路径
 			}
@@ -2319,9 +2351,10 @@ var ArchiveWorkspaceRegistry = class extends (WorkspaceRegistry as unknown as Re
 			const ws = table.get(workspaceId);
 			if (ws === void 0) continue;
 			for (const sessionId of ws.sessionIds) accountedSessionIds.add(sessionId);
-			if (typeof ws.path === "string" && ws.path.length > 0) {
-				const lexKey = lexicalNormalizePath(ws.path);
-				const resolved = await resolvePath(ws.path, pathCache);
+			const wsPath = workspaceMainDirectory(this, workspaceId);
+			if (wsPath !== void 0 && wsPath.length > 0) {
+				const lexKey = lexicalNormalizePath(wsPath);
+				const resolved = await resolvePath(wsPath, pathCache);
 				const meta = {
 					workspaceId,
 					path: resolved.displayPath,

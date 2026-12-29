@@ -5,7 +5,7 @@
 **DeepSeek Harness 的项目 / 会话管理插件：多文件夹项目编辑、未分组重链、悬浮卡报错，以及归档会话的检索、恢复、收藏、跨工作区移动、回收站与闲置自动归档**
 
 [English](README.en.md) · [Apache-2.0](LICENSE)
-[![DSH 支持至 0.3.0-rc.5](https://img.shields.io/badge/DSH-%E6%94%AF%E6%8C%81%E8%87%B3%200.3.0--rc.5-2563eb.svg)](#安装)
+[![DSH 支持至 0.4.0-rc.1](https://img.shields.io/badge/DSH-%E6%94%AF%E6%8C%81%E8%87%B3%200.4.0--rc.1-2563eb.svg)](#安装)
 
 
 </div>
@@ -108,8 +108,8 @@ dsh plugin --profile web add github:ZixinYZX/dsh-session-manager
 
 安装后重启 DSH 并硬刷新浏览器（`Ctrl+Shift+R`）。
 
-- 宿主支持范围：`engines.dsh: >=0.2.2-rc.1 <0.4.0-0`（开发者验证基线 `0.3.0-rc.5`）。
-- 已验证的里程碑宿主：`0.2.2-rc.1`、`0.2.2-rc.5`、`0.3.0-rc.1`、`0.3.0-rc.2`、`0.3.0-rc.3`、`0.3.0-rc.4`、`0.3.0-rc.5`。
+- 宿主支持范围：`engines.dsh: >=0.2.2-rc.1`（无最高版本限制，开发者验证基线 `0.4.0-rc.1`）。
+- 已验证的里程碑宿主：`0.2.2-rc.1`、`0.2.2-rc.5`、`0.3.0-rc.1`、`0.3.0-rc.2`、`0.3.0-rc.3`、`0.3.0-rc.4`、`0.3.0-rc.5`、`0.4.0-rc.1`。
 
 ## 开发
 
